@@ -3,8 +3,7 @@
 The S8 port (`devices/dreamlte`) moved to the S8+, iOS 16.5 (20F66). **It runs**: tested on one phone, an SM-G955F, in
 December 2026. Android's BOOT and SYSTEM partitions are replaced and USERDATA is erased for iOS's data; keep a backup.
 
-It is built on Wiktor Wdowiak's Galaxy S8 port (this repository's upstream), the Scion project and HakiOS, with the
-Exynos 8895 work of the Note8 fork (olivia-hye/scion-greatlte: Mali-G71 `fwidth` fix, sensor hub, front camera).
+What it is built from, and for what: [Credits](../../README.md#credits).
 
 ## What works (December 2026)
 
