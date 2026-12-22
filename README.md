@@ -25,9 +25,10 @@ the S8+ has a different touch controller, and its sound, vibration, sensors, cam
 | **Vibration, flashlight** | **Works** | 4 flashlight levels |
 | **Rotation sensors** | **Works** | needs the sensor hub's firmware from your own phone |
 | **Front camera** | **Works** | opens instantly and runs smoothly (1632x1224) |
-| **Microphone** | **Broken** | picks up almost nothing; a recorded voice cannot be heard |
-| **Power off** | **Partial** | the slider can hang; hold Power + Volume Down |
-| **Rear camera** | **Broken** | no picture yet |
+| **Video recording** | **Partial** | records, but a recorded video takes a very long time to save |
+| **Microphone** | **Broken** | records a loud hiss that keeps growing; a voice cannot be heard over it |
+| **Power off** | **Broken** | the slider does not turn the phone off: it hangs on the frozen SpringBoard loading screen. Hold Power + Volume Down to restart it |
+| **Rear camera** | **Broken** | no picture. The sensor and its companion chip answer and the firmware loads, but it starts only some of the time and no frame has come through: [what was tried](devices/dream2lte/README.md#the-rear-camera-what-was-done-and-tried) |
 
 ## How it differs from the S8 port
 

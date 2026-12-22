@@ -17,11 +17,49 @@ Exynos 8895 work of the Note8 fork (olivia-hye/scion-greatlte: Mali-G71 `fwidth`
 | Vibration, flashlight (4 levels) | works |
 | Rotation sensors | works, **needs the sensor hub's firmware from your own phone** (below) |
 | Settings and files survive a reboot | works (USERDATA) |
-| Microphone | does not work: picks up almost nothing, a recorded voice cannot be heard |
+| Microphone | does not work: records a loud hiss that keeps growing, a voice cannot be heard over it |
 | Front camera | works: opens instantly and runs smoothly (1632x1224) |
-| Rear camera | does not work |
-| Power off | unreliable: the slider can hang. Hold Power + Volume Down |
+| Video recording | records, but a recorded video takes a very long time to save |
+| Rear camera | does not work: no picture yet ([what was done and tried](#the-rear-camera-what-was-done-and-tried)) |
+| Power off | does not work: the slider leaves the phone hanging on the frozen SpringBoard loading screen. Hold Power + Volume Down to restart it |
 | Calls, mobile data | not set up by this port |
+
+## The rear camera: what was done and tried
+
+**Where it stands: no picture.** Work on it was paused on 20 December 2026. It is off by default, so the Camera app uses the
+front camera; `cam_s8p_rear=1` turns it on for testing.
+
+The S8+'s rear sensor (Samsung S5K2L2) does not talk to the processor directly. Its picture goes through a second chip, the
+73C3 "companion", which needs its own firmware loaded each time the camera starts. The wiring and start-up order follow the
+mainline Linux work for the Exynos 8895 (proshiv85-byte/exynos8895-mainline), where this camera does stream.
+
+What gets as far as working:
+
+- power, clocks and resets for the sensor, the companion and the image stabiliser, in the order they need;
+- both chips answer on the bus and give the right IDs;
+- the companion's firmware (228,944 bytes) uploads over SPI, with its checksum read back from the chip;
+- the companion starts and reports its version, **but only some of the time**.
+
+What is still wrong:
+
+- on some starts the firmware never comes up;
+- when it does come up, **no frame reaches the processor**.
+
+What was tried:
+
+| Tried | Result |
+|---|---|
+| Resetting the companion and sending the firmware again | did not help when it failed to start |
+| Turning everything off for half a second, then starting once more | in the driver; no picture |
+| Raising the companion's core voltage from 0.8 V to 0.825 V | no better |
+| Speeding up the control bus (each write took about 12.6 ms, so the sensor's settings took 12 s) | the driver now measures the bus and sets its speed; no picture |
+| Configuring the companion straight before the sensor starts, in the Linux driver's exact order | no picture |
+| Telling the companion there is no calibration data, and turning its HDR and autofocus statistics off | no picture |
+| Reading the companion's error and frame counters, and its bypass mode, to find where the picture stops | built in for the next attempt; the cause has not been found |
+
+The code is `rear73_*` and `r73_*` in `drivers/camera/exynos/hakios.exynos_camera_8895.c`. To work on it you also need the
+73C3 firmware and the S5K2L2 register tables, which are placeholders here (below). A good place to start is why the
+firmware comes up only some of the time.
 
 ## Not in this repository
 
