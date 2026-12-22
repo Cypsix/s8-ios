@@ -1,11 +1,63 @@
-# S8-iOS (`dreamlte` / SM-G950F)
+# iOS 16.5 on the Galaxy S8+ (`dream2lte` / SM-G955F)
+
+An iOS 16.5 (20F66) port for the **Samsung Galaxy S8+ (`SM-G955F`, Exynos 8895, Mali-G71)**. It runs on a real phone:
+home screen, touch, GPU, Wi-Fi, Bluetooth, sound and the front camera.
+
+It started from [Wiktor Wdowiak's Galaxy S8 port](https://github.com/WiktorWdowiak/s8-ios) and has since gone its own way:
+the S8+ has a different touch controller, and its sound, vibration, sensors, camera and USB work were done for this phone.
+**Do not flash an S8 image on an S8+, or the other way round.**
+
+- **Full S8+ page (what works, limits, how it is built):** [devices/dream2lte/README.md](devices/dream2lte/README.md)
+- **Not a ready-made download.** You need your own iPhone X iOS 16.5 IPSW and your own phone's firmware; nothing of Apple's
+  or Samsung's firmware is in here. This published tree has not been built and flashed in exactly this form yet.
+- **It replaces Android** and erases USERDATA. Back up BOOT, SYSTEM and EFS in TWRP first.
+
+## Galaxy S8+ status (one SM-G955F, December 2026)
+
+| Area | State | Details |
+|---|---|---|
+| **Home screen, gestures** | **Works** | settings and files survive a reboot (USERDATA) |
+| **CPU** | **Works** | 8 cores |
+| **Touch, keys** | **Works** | a new driver for the S8+'s STM FTS8CD56 (`hakios.stm_fts.c`); the S8 has a Samsung S6SY761 |
+| **GPU (Mali-G71)** | **Works** | Mesa Panfrost |
+| **Wi-Fi, Bluetooth** | **Works** | Bluetooth audio too |
+| **Speaker** | **Works** | the earpiece plays media along with it, quietly |
+| **Vibration, flashlight** | **Works** | 4 flashlight levels |
+| **Rotation sensors** | **Works** | needs the sensor hub's firmware from your own phone |
+| **Front camera** | **Partial** | 1632x1224; slow, 15-20 s until the picture shows |
+| **Microphone** | **Partial** | records, with a loud constant hiss |
+| **Power off** | **Partial** | the slider can hang; hold Power + Volume Down |
+| **Rear camera** | **Broken** | |
+| **App Store, iCloud** | **Not supported** | |
+
+## How it differs from the S8 port
+
+| | Galaxy S8 port | This S8+ port |
+|---|---|---|
+| Touch driver | `s6sy761` | `stm_fts`, with the touch power supplies switched on by the driver |
+| Vibration | in progress | works |
+| Wi-Fi, Bluetooth | in progress | work |
+| Rotation sensors, front camera, flashlight | not listed | work (camera slow) |
+| Earpiece as a second speaker | no | yes |
+
+The S8 column is the S8 port's own table below, as of 11 December 2026.
+
+## Credits
+
+[Wiktor Wdowiak](https://github.com/WiktorWdowiak/s8-ios) (Galaxy S8 port),
+[Scion](https://github.com/Scion-Project/scion-kernel), [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel), and the
+Galaxy Note8 port (olivia-hye/scion-greatlte: Mali-G71 fix, sensor hub and front camera work for the Exynos 8895).
+
+---
+
+# Galaxy S8 (`SM-G950F` / `dreamlte`), the port this one started from
 
 iOS 16 port for the **Samsung Galaxy S8 (`SM-G950F` / `dreamlte`, Exynos 8895, Mali-G71 MP20)**, based on [Scion-Project/scion-kernel](https://github.com/Scion-Project/scion-kernel) (`main`) and referencing [Floppikrob/ios-galaxy-s8](https://github.com/Floppikrob/ios-galaxy-s8), [Scion-Project/scion-starlte](https://github.com/Scion-Project/scion-starlte), and [danstronics/ios-s9plus-exynos](https://github.com/danstronics/ios-s9plus-exynos).
 
 - **Tracker:** [hackios.appaiproxy.com/device/s8](https://hackios.appaiproxy.com/device/s8)
 - **Session notes:** [HANDOFF.md](HANDOFF.md)
 
-## Galaxy S8 (`SM-G950F`) Status
+## Galaxy S8 status, as its author records it
 
 | Area | State | Details |
 |---|---|---|
