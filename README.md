@@ -24,11 +24,10 @@ the S8+ has a different touch controller, and its sound, vibration, sensors, cam
 | **Speaker** | **Works** | the earpiece plays media along with it, quietly |
 | **Vibration, flashlight** | **Works** | 4 flashlight levels |
 | **Rotation sensors** | **Works** | needs the sensor hub's firmware from your own phone |
-| **Front camera** | **Partial** | 1632x1224; slow, 15-20 s until the picture shows |
-| **Microphone** | **Partial** | records, with a loud constant hiss |
+| **Front camera** | **Works** | opens instantly and runs smoothly (1632x1224) |
+| **Microphone** | **Broken** | picks up almost nothing; a recorded voice cannot be heard |
 | **Power off** | **Partial** | the slider can hang; hold Power + Volume Down |
-| **Rear camera** | **Broken** | |
-| **App Store, iCloud** | **Not supported** | |
+| **Rear camera** | **Broken** | no picture yet |
 
 ## How it differs from the S8 port
 
@@ -37,7 +36,7 @@ the S8+ has a different touch controller, and its sound, vibration, sensors, cam
 | Touch driver | `s6sy761` | `stm_fts`, with the touch power supplies switched on by the driver |
 | Vibration | in progress | works |
 | Wi-Fi, Bluetooth | in progress | work |
-| Rotation sensors, front camera, flashlight | not listed | work (camera slow) |
+| Rotation sensors, front camera, flashlight | not listed | work |
 | Earpiece as a second speaker | no | yes |
 
 The S8 column is the S8 port's own table below, as of 11 December 2026.

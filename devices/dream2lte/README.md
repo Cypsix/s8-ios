@@ -17,12 +17,11 @@ Exynos 8895 work of the Note8 fork (olivia-hye/scion-greatlte: Mali-G71 `fwidth`
 | Vibration, flashlight (4 levels) | works |
 | Rotation sensors | works, **needs the sensor hub's firmware from your own phone** (below) |
 | Settings and files survive a reboot | works (USERDATA) |
-| Microphone | records, with a constant loud hiss |
-| Front camera | works at 1632x1224; 15-20 s until the picture shows, slow |
+| Microphone | does not work: picks up almost nothing, a recorded voice cannot be heard |
+| Front camera | works: opens instantly and runs smoothly (1632x1224) |
 | Rear camera | does not work |
 | Power off | unreliable: the slider can hang. Hold Power + Volume Down |
 | Calls, mobile data | not set up by this port |
-| App Store, iCloud sign-in | not supported |
 
 ## Not in this repository
 
