@@ -3,8 +3,7 @@
 An iOS 16.5 (20F66) port for the **Samsung Galaxy S8+ (`SM-G955F`, Exynos 8895, Mali-G71)**. It runs on a real phone:
 home screen, touch, GPU, Wi-Fi, Bluetooth, sound and the front camera.
 
-This is the S8+'s own port, not the Galaxy S8 one. **Do not flash an S8 image on an S8+, or the other way round.**
-What it is built from is listed under [Credits](#credits).
+**Only for the Galaxy S8+ (SM-G955F).** Do not flash it on any other phone.
 
 - **Full S8+ page (what works, limits, how it is built):** [devices/dream2lte/README.md](devices/dream2lte/README.md)
 - **Not a ready-made download.** You need your own iPhone X iOS 16.5 IPSW and your own phone's firmware; nothing of Apple's
@@ -40,15 +39,23 @@ What it is built from is listed under [Credits](#credits).
 
 Details and build notes: [devices/dream2lte/README.md](devices/dream2lte/README.md).
 
+## Documentation and licences
+
+The shared kernel's documentation is in [docs/](docs/index.md). It is general, not about the S8+: for
+this phone use the S8+ page above.
+
+Licences: [LICENSE](LICENSE), [LICENSING.md](LICENSING.md), [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md),
+[NOTICE](NOTICE), [LEGAL.md](LEGAL.md). This is an experiment and is not affiliated with Apple or Samsung.
+
 ## Credits
 
-What this S8+ port uses, and for what:
+The projects this S8+ port uses, and for what:
 
 | Project | Used here for |
 |---|---|
 | [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) | the original port of Apple's open-source XNU kernel to Android phones, and its drivers |
 | [Scion](https://github.com/Scion-Project/scion-kernel) | the kernel, loader, tools and Exynos drivers, built on HakiOS |
-| [Wiktor Wdowiak's Galaxy S8 port](https://github.com/WiktorWdowiak/s8-ios) | the starting code for the Exynos 8895; this repository is a fork of it |
+| [Wiktor Wdowiak's Galaxy S8 port](https://github.com/WiktorWdowiak/s8-ios) | the starting code for the Exynos 8895 processor |
 | [olivia-hye/scion-greatlte](https://github.com/olivia-hye/scion-greatlte) (Galaxy Note8) | the Mali-G71 drawing fix, the sensor hub and the front camera driver |
 | [Floppikrob/ios-galaxy-s8](https://github.com/Floppikrob/ios-galaxy-s8) | how the boot image is packed on the phone's own BOOT image, and the charger's bus setup |
 | [proshiv85-byte/exynos8895-mainline](https://github.com/proshiv85-byte/exynos8895-mainline) | the rear camera's wiring and start-up order (not working yet) |
@@ -57,11 +64,3 @@ What this S8+ port uses, and for what:
 | [Mesa](https://www.mesa3d.org/) (Panfrost) | drawing on the Mali-G71 |
 
 These projects have their own credits and sources; see their pages.
-
-## Documentation and licences
-
-The shared kernel's documentation is in [docs/](docs/index.md). It comes from Scion and HakiOS and mostly describes other
-phones, such as the Galaxy S9.
-
-Licences: [LICENSE](LICENSE), [LICENSING.md](LICENSING.md), [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md),
-[NOTICE](NOTICE), [LEGAL.md](LEGAL.md). This is an experiment and is not affiliated with Apple or Samsung.

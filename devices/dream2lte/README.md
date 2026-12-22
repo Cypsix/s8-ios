@@ -1,7 +1,6 @@
 # Galaxy S8+ (`dream2lte`, SM-G955F, Exynos 8895)
 
-The S8 port (`devices/dreamlte`) moved to the S8+, iOS 16.5 (20F66). **It runs**: tested on one phone, an SM-G955F, in
-December 2026. Android's BOOT and SYSTEM partitions are replaced and USERDATA is erased for iOS's data; keep a backup.
+iOS 16.5 (20F66) on the Galaxy S8+. **It runs**: tested on one phone, an SM-G955F, in December 2026. Android's BOOT and SYSTEM partitions are replaced and USERDATA is erased for iOS's data; keep a backup.
 
 What it is built from, and for what: [Credits](../../README.md#credits).
 
@@ -69,7 +68,7 @@ firmware comes up only some of the time.
 - **The built kernel and UEFI.** Build them yourself: `xnu/xnu-8796-dream2lte.patch` holds the changes this port makes to
   the XNU 8796 tree itself (apply it on the Scion fork at `745c2ea`, after `xnu/sync-drivers.sh`).
 
-This branch has been put together from the tree the phone runs, with the above taken out. That exact cleaned-up tree has
+This repository has been put together from the tree the phone runs, with the above taken out. That exact cleaned-up tree has
 not itself been built and flashed yet, so expect to fix small things.
 
 ## The command line it runs with
@@ -79,40 +78,38 @@ system_apfs=ufs_SYSTEM ca_vbl=1 max77705_haptic=1 torch=3 bt=7 wdt=0 cam=5`, plu
 kernel. **Do not use `sweetreboot=` or `sweetwdog=` on this phone**: their buffer at 0xFED14000 is the S9's, and is the
 modem's memory here.
 
-## What is different from the S8
+## The S8+'s hardware, and what drives it
 
-Every fact below comes from Samsung's own S8+ kernel source (`acroreiser/android_kernel_samsung_universal8895`,
-`exynos8895-dream2lte_*.dts*` compared with the `dreamlte` ones).
+The facts come from Samsung's own S8+ kernel source (`acroreiser/android_kernel_samsung_universal8895`,
+`exynos8895-dream2lte_*.dts*`).
 
-| | Galaxy S8 (G950F) | Galaxy S8+ (G955F) | What this port does |
-|---|---|---|---|
-| SoC, RAM banks, reserved memory, GIC, PMU, keys, panel size | | the same | the S8's values, under the name `dream2lte` |
-| **Touch controller** | Samsung S6SY761 at 0x48 on hsi2c_23 | **STM FTS8CD56 at 0x49** on the same bus | new driver `drivers/input/touch/hakios.stm_fts.c` (`stm_fts=1`) |
-| **Touch supplies** (S2MPS17 LDO34 / LDO35) | left on by the boot loader, AVDD 3.0 V | **not** left on, AVDD **3.3 V** | the driver switches them on if they are off; the S8 shim sets 3.3 V with `BOARD=dream2lte` |
-| Battery | 3000 mAh | 3500 mAh | `battery_boards` in `hakios.max77705.c` |
-| Panel | S6E3HA6 "dream1" | S6E3HA6 "dream2" | nothing: the 8895 path of `hakios.s6e3ha8.c` keeps the boot loader's gamma |
-| Audio, Wi-Fi/BT, GPU, UFS | | the same chips | the S8's drivers now also accept `dream2lte` |
-| Motor | | a different duty table | haptics work (`max77705_haptic=1`) |
+| Part | In the S8+ | What this port does |
+|---|---|---|
+| Touch controller | STM FTS8CD56 at 0x49 on hsi2c_23 | its own driver, `drivers/input/touch/hakios.stm_fts.c` (`stm_fts=1`) |
+| Touch supplies | S2MPS17 LDO34 and LDO35 (3.3 V), not left on by the boot loader | the touch driver switches them on |
+| Battery | 3500 mAh | its values in `hakios.max77705.c` |
+| Panel | S6E3HA6 "dream2", 1440x2960 | the boot loader's gamma is kept |
+| Vibration motor | PWM-driven, with the S8+'s own duty | works (`max77705_haptic=1`) |
+| Rear camera | S5K2L2 behind the 73C3 companion | unfinished (above) |
 
 ## Files
 
-- `xnuloader/platforms/dream2lte.c`: the loader's platform (`loader_platform=dream2lte`), a sibling of the S8's.
-- `devices/dream2lte/`: `device.conf`, `configs/dream2lte_defconfig` + `dream2lte.config`, `mkimage.sh` (the S8's UEFI).
+- `xnuloader/platforms/dream2lte.c`: the loader's platform (`loader_platform=dream2lte`).
+- `devices/dream2lte/`: `device.conf`, `configs/dream2lte_defconfig` + `dream2lte.config`, `mkimage.sh`. The UEFI is the one in `devices/dreamlte/prebuilt`, the Exynos 8895 target Mu-Silicium has.
 - `drivers/input/touch/hakios.stm_fts.c`: the touch driver, registered in `drivers/map`, `drivers/input/conf`,
   `hakios.input.c` and `hakios.stubs.c`.
-- The S8 drivers that check for the S8 by name (Wi-Fi, PCIe, Bluetooth, ABOX, MAX98506, CS47L93, cpufreq, TMU,
-  MAX77705) also accept `dream2lte`, whichever way the name reaches them: `/arm-io`'s `device_type` (`dream2lte` from
-  the loader, `dream2lte-io` from the S8 shim's ADT) or `loader_platform=`.
-- For the S8 shim (Floppikrob/ios-galaxy-s8): `floppi-dream2lte.patch` adds `BOARD=dream2lte` to `shim/dreamlte/build.sh`,
+- The Exynos 8895 drivers that check the phone's name (Wi-Fi, PCIe, Bluetooth, ABOX, MAX98506, CS47L93, cpufreq, TMU,
+  MAX77705) accept `dream2lte`, whichever way the name reaches them: `/arm-io`'s `device_type` (`dream2lte` from
+  the loader, `dream2lte-io` from the shim's ADT) or `loader_platform=`.
+- For the other boot route, a shim (Floppikrob/ios-galaxy-s8): `floppi-dream2lte.patch` adds `BOARD=dream2lte` to `shim/dreamlte/build.sh`,
   `tools/dreamlte/make-boot.sh` and `tools/mkadt_dreamlte.py --board`.
 
 ## First run
 
-Use exactly the S8's way of building and flashing, with three changes:
 
-1. Your **own** S8+ stock `BOOT.img` (the image takes its header and device tree from it), never an S8 one.
-2. `BOARD=dream2lte` when you build the boot image (shim path) or `devices/dream2lte/mkimage.sh` (loader path).
-3. On the kernel's command line: `stm_fts=1` in place of `s6sy761=1`. Leave Wi-Fi, Bluetooth and audio arguments out
+1. Use your **own** S8+'s stock `BOOT.img`: the image takes its header and device tree from it.
+2. Build the boot image with `devices/dream2lte/mkimage.sh` (`build-on-pc.sh` does it for you).
+3. On the kernel's command line: `stm_fts=1`. Leave Wi-Fi, Bluetooth and audio arguments out
    of the first run; add them once the home screen and touch work.
 
 What to look for in the log (`/proc/last_kmsg` or the sweetlog from TWRP):
@@ -125,4 +122,4 @@ If the chip does not answer: try `stm_fts_rs=0` (a STOP between write and read),
 `stm_fts_steps=N` stops after step N (1 to 6) to narrow down where it fails.
 
 Also check the RAM banks once: in TWRP, `adb pull /sys/firmware/fdt` and compare its `memory@` nodes with
-`xnuloader/platforms/dream2lte.c` (they should be the S8's).
+`xnuloader/platforms/dream2lte.c`.
