@@ -14,3 +14,10 @@ driver EXYNOS_USB
 	requires USB_GADGET EXYNOS_ACPM
 	help    the Galaxy S9's USB port, the SoC's half for USB_GADGET: the Exynos 9810's PMU isolation, clocks and USB 2.0
 	help    PHY (the BSP's USB 3.1 CAL sequence), the SuperSpeed side held idle; usb_gadget_clk=1, usb_gadget_ldo=1
+
+driver EXYNOS8895_USB
+	file    bsd/dev/hakios.exynos8895_usb.c
+	default n
+	requires USB_GADGET
+	help    the Galaxy S8/S8+'s USB port, the SoC's half for USB_GADGET (usb_gadget_soc=exynos8895): the Exynos 8895's PMU
+	help    isolation, clocks and USB PHY (the BSP's USB 3.0 CAL, version 01_1_1), high speed only; usb_gadget_clk=1

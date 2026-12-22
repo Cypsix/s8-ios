@@ -693,6 +693,16 @@ def boot_args(parsed):
     return args
 
 
+def device_builtin_args(root, config):
+    """devices/<device>/builtin-args.txt: this phone's arguments built into the kernel, one or more a line, # comments. The
+    kernel looks at its command line first and at these after it (pexpert/gen/bootargs.c), so the line gives only what the
+    loader or user space reads too, and what is to be changed for a run. [] when the device has no such file."""
+    path = os.path.join(root, "devices", str(config.get("DEVICE", "")).strip('"'), "builtin-args.txt")
+    if not os.path.isfile(path):
+        return []
+    return [w for line in open(path, encoding="utf-8") for w in line.split("#", 1)[0].split()]
+
+
 def split_builtin(config, args):
     """(what goes on the line, what is built into the kernel) of a configuration's arguments: with CONFIG_BUILTIN_ARGS=y the
     arguments only the kernel reads are built in. PE_parse_boot_argn looks at the line first, then at those."""
@@ -1141,7 +1151,7 @@ def cmd_kernel(a):
         changed.append("config/MASTER.hakios")
     if write_if_changed(os.path.join(tree, "bsd", "dev", "hakios.drivers.h"), drivers_header(built, sources, str(config.get("DEVICE", "")).strip('"'),
                                                                                          soc_header(a.root, str(config.get("SOC", "")).strip('"')),
-                                                                                         split_builtin(config, check(config)[1])[1])):
+                                                                                         device_builtin_args(a.root, config) or split_builtin(config, check(config)[1])[1])):
         changed.append("bsd/dev/hakios.drivers.h")
     removed = stale_objects(tree) if choice_changed and os.path.isdir(os.path.join(tree, "BUILD", "obj")) else 0
     on = [d.name.lower() for d in DRIVERS if built.get(d.symbol)]

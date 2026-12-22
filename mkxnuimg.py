@@ -39,6 +39,9 @@ DEVICES = {
     # the device tree or anything else past the image it was told of would otherwise put it over the payload)
     'starlte': dict(fd_base=0x8F000000, gzip=False, append_dtb=False, dtb_arg=False, header_size=True),
     'dreamlte': dict(fd_base=0xC9000000, gzip=False, append_dtb=False, dtb_arg=False, header_size=True),
+    # (the S8+ boots the S8's UEFI: the same SoC, memory map and panel size; devices/dream2lte/mkimage.sh)
+    'dream2lte': dict(fd_base=0xC9000000, gzip=False, append_dtb=False, dtb_arg=False, header_size=True,
+                      uefi_from='dreamlte', stock_boot=True),
     # (no UEFI: the shim is the SoC repository's, socs/lga, and starts the loader itself)
     'frankel': dict(fd_base=0, shim=os.path.join('socs', 'lga', 'shim', 'shim.bin')),
 }
@@ -46,7 +49,9 @@ TARGET = os.environ.get('UEFI_TARGET') or 'redwood'
 if TARGET not in DEVICES:
     sys.exit(f'mkxnuimg.py: no packing known for {TARGET} (DEVICES in this file: {", ".join(DEVICES)})')
 DEV = DEVICES[TARGET]
-PREBUILT = os.path.join(HERE, 'devices', TARGET, 'prebuilt')
+# (a device with no UEFI of its own boots another's: uefi_from, its Mu-Silicium target and prebuilt/)
+UEFI_NAME = DEV.get('uefi_from', TARGET)
+PREBUILT = os.path.join(HERE, 'devices', UEFI_NAME, 'prebuilt')
 FD_BASE, FD_SIZE = env_int('FD_BASE', DEV['fd_base']), env_int('FD_SIZE', 0x200000)
 PAYLOAD_BASE, PAYLOAD_MAX = env_int('PAYLOAD_BASE', 0xF0000000), 0x04000000
 
@@ -127,7 +132,7 @@ if DEV.get('shim'):
     shim_image()
     sys.exit(0)
 
-fd_path = os.environ.get('UEFI_FD') or os.path.join(MU, f'Build/{TARGET}Pkg/{args.mode}_CLANGPDB/FV/SILICIUM_UEFI.fd')
+fd_path = os.environ.get('UEFI_FD') or os.path.join(MU, f'Build/{UEFI_NAME}Pkg/{args.mode}_CLANGPDB/FV/SILICIUM_UEFI.fd')
 if os.path.isfile(fd_path) and os.path.isdir(os.path.join(MU, 'BootShim')):
     shim_dir = os.path.join(MU, 'BootShim')
     for f in ('BootShim.elf', 'BootShim.bin'):
@@ -137,7 +142,7 @@ if os.path.isfile(fd_path) and os.path.isdir(os.path.join(MU, 'BootShim')):
                            f'CFLAGS=--target=aarch64-linux-gnu -DPAYLOAD_BASE={PAYLOAD_BASE:#x}'],
                           cwd=shim_dir, stdout=subprocess.DEVNULL)
     parts = {'shim': os.path.join(shim_dir, 'BootShim.bin'), 'fd': fd_path,
-             'dtb': os.path.join(MU, f'Resources/DTBs/{TARGET}.dtb'), 'ramdisk': os.path.join(MU, 'Resources/ramdisk'),
+             'dtb': os.path.join(MU, f'Resources/DTBs/{UEFI_NAME}.dtb'), 'ramdisk': os.path.join(MU, 'Resources/ramdisk'),
              'mkbootimg': os.path.join(MU, 'Resources/Scripts/mkbootimg.py')}
 else:
     parts = {'shim': os.path.join(PREBUILT, 'BootShim.bin'), 'fd': os.path.join(PREBUILT, 'SILICIUM_UEFI.fd'),
@@ -169,6 +174,44 @@ if args.payload:
     blob += data
     blob += b'\0' * (-len(blob) % 16)
     print(f'payload: {len(data)} bytes, bytesum={sum(data) & 0xffffffff:08x}')
+
+# STOCK_BOOT=<the phone's own BOOT image> (the S8 and S8+: no dtb partition; S-Boot takes the device tree, DTBH, from the
+# BOOT image's "dt" section, as the stock image carries it): a boot image of header version 0 made on the stock one: its
+# addresses, page size, name and DTBH kept, the kernel ours, the ramdisk Silicium's placeholder, SEANDROIDENFORCE at the end
+# (Floppikrob/ios-galaxy-s8, tools/dreamlte_mkboot.py, does the same for its own shim). Required where DEVICES says stock_boot.
+def samsung_v0(stock_path, kernel_blob, ramdisk_blob, out):
+    import hashlib
+    stock = open(stock_path, 'rb').read()
+    assert stock[:8] == b'ANDROID!', f'{stock_path}: not an Android boot image'
+    (ksz, kaddr, rsz, raddr, ssz, saddr, tags, page, dtsz, osver) = struct.unpack_from('<10I', stock, 8)
+    assert page in (2048, 4096) and dtsz > 0, f'{stock_path}: no "dt" section (is this the phone\'s own BOOT image?)'
+    pages = lambda n: (n + page - 1) // page * page
+    off = page + pages(ksz) + pages(rsz) + pages(ssz)
+    dt = stock[off:off + dtsz]
+    assert dt[:4] == b'DTBH', f'{stock_path}: its "dt" section is not a DTBH'
+    sha = hashlib.sha1()
+    for b in (kernel_blob, ramdisk_blob, b'', dt):
+        sha.update(b)
+        sha.update(struct.pack('<I', len(b)))
+    hdr = bytearray(stock[:page])
+    struct.pack_into('<10I', hdr, 8, len(kernel_blob), kaddr, len(ramdisk_blob), raddr, 0, saddr, tags, page, len(dt), osver)
+    hdr[0x40:0x240] = b'\0' * 0x200                     # no command line: the shim and the UEFI take none
+    hdr[0x240:0x260] = sha.digest() + b'\0' * 12
+    hdr[0x260:0x660] = b'\0' * 0x400
+    img = bytearray(hdr)
+    for b in (kernel_blob, ramdisk_blob, dt):
+        img += b + b'\0' * (pages(len(b)) - len(b))
+    img += b'SEANDROIDENFORCE'
+    open(out, 'wb').write(img)
+    print(f'{out}: {len(img)} bytes, header v0 from {os.path.basename(stock_path)} (kernel {len(kernel_blob)}, '
+          f'ramdisk {len(ramdisk_blob)}, DTBH {len(dt)})')
+
+if DEV.get('stock_boot'):
+    stock_path = os.environ.get('STOCK_BOOT')
+    if not stock_path or not os.path.isfile(stock_path):
+        sys.exit(f'mkxnuimg.py: {TARGET} needs STOCK_BOOT=<the phone\'s own BOOT image> (its header and device tree are kept)')
+    samsung_v0(stock_path, blob, open(parts['ramdisk'], 'rb').read(), args.output)
+    sys.exit(0)
 
 if os.environ.get('DTB'): parts['dtb'] = os.environ['DTB']
 dtb = open(parts['dtb'], 'rb').read() if 'dtb' in parts else b''

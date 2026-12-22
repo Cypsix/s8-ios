@@ -59,8 +59,16 @@
 #include <sys/systm.h>
 #include <sys/sysctl.h>
 #include "hakios.exynos_cpufreq_ceiling.h"	/* (the M3s' rule above 1794000: cpufreq_big= too) */
+/*
+ * The Exynos 8895's DVFS plug-in for the APM: a table taken from the phone's own firmware, kept out of the repository
+ * (.gitignore). Without it this file still builds, and the PMIC's registers (the S8+'s touch supplies, the codec's)
+ * are reached as before; only the plug-in is not loaded, so the CPU keeps the boot loader's clocks.
+ */
 #ifdef EXYNOS_ACPM_NO_BUILD_INFO
+#if __has_include("hakios.exynos8895_acpm_dvfs_fw.h")
 #include "hakios.exynos8895_acpm_dvfs_fw.h"
+#define HAKIOS_ACPM_8895_DVFS_FW 1
+#endif
 #endif
 
 #define MBOX_PA         EXYNOS_APM_MBOX_PA
@@ -295,7 +303,7 @@ hakios_acpm_init(int (*say)(const char *, ...))
 	}
 	ready = acpm_ready;
 	lck_mtx_unlock(&acpm_lock);
-#ifdef EXYNOS_ACPM_NO_BUILD_INFO
+#if defined(EXYNOS_ACPM_NO_BUILD_INFO) && defined(HAKIOS_ACPM_8895_DVFS_FW)
 	if (ready && channels[HAKIOS_ACPM_CH_ACPM].usable) {
 		static bool dvfs_loaded;
 		if (!dvfs_loaded) {
@@ -655,6 +663,33 @@ hakios_acpm_stop(void)
 #define BUS_HOLD_MS             1000u   /* bus_max=2: busy if a frame or a decode came within this */
 #define BUS_IDLE_MS             5000u   /* ... and back to the boot rates after this much without */
 #define BUS_REASK_MS            10000u  /* bus_max=1: asked again this often (the APM may have been asked otherwise) */
+#ifdef EXYNOS_TMU_8895_PA
+/*
+ * The Exynos 8895 (Galaxy S8, S8+, Note8): acpm_dvfs_exynos8895.h: mif 0, int 1, cpucl0 2, cpucl1 3, g3d 4, intcam 5,
+ * cam 6, disp 7, g3dm 8, cp 9 (no FSYS0, so CAM and DISP are one lower than the 9810's). The limits from the S8+'s own
+ * device tree (dream2lte, devfreq_* freq_info = <initial default_qos suspend min MAX reboot>, boot_info = <s kHz>):
+ * MIF max 2093000, boot 1794000 for 40 s, and a default_qos of 208000 that Samsung's devfreq drops to when nothing asks;
+ * INT max and boot 667000; DISP max and boot 630000; INTCAM max 690000 boot 640000; CAM max 690000 boot 630000.
+ * PLL_MIF: CMU_MIF at 0x16000000, PLL_CON0_PLL_MIF +0x100 (cal-if exynos8895 cmucal-sfr.c:31, 1571; a PLL_1050X,
+ * 26 MHz * M / P >> S, its table 4264 / 3731 / 2577 / 1418 MHz, cmucal-node.c:32-37). bus_mask's default here is INT and
+ * DISP (0x82): MIF is only measured, never asked (on the S9+ a bare MIF request hung the phone).
+ */
+#define CMU_MIF_PA              0x16000000u
+#define CMU_MIF_PLL_CON0        0x100
+static const char *const bus_names[BUS_DOMAINS_MOST] = {
+	"MIF", "INT", "CPUCL0", "CPUCL1", "G3D", "INTCAM", "CAM", "DISP", "G3DM", "CP", "?", "?", "?",
+};
+static const struct bus_pin { uint32_t index, samsung_max, samsung_boot; } bus_pins[] = {
+	{ 0, 2093000, 1794000 },        /* MIF */
+	{ 1, 667000, 667000 },          /* INT */
+	{ 7, 630000, 630000 },          /* DISP */
+	{ 5, 690000, 640000 },          /* INTCAM */
+	{ 6, 690000, 630000 },          /* CAM */
+};
+#define BUS_MASK_DEFAULT        0x82u
+/* the 8895's APM is asked with Samsung's whole dfs_id (0x0B04000N), as the CPU governor asks it (it answers that) */
+#define BUS_ID(n)               (0x0B040000u | (n))
+#else
 #define CMU_MIF_PA              0x1B800000u     /* Apollo cal-if exynos9810 cmucal-sfr.c: CMU_MIF; PLL_CON0_PLL_MIF +0x120 */
 #define CMU_MIF_PLL_CON0        0x120
 
@@ -668,9 +703,12 @@ static const struct bus_pin { uint32_t index, samsung_max, samsung_boot; } bus_p
 	{ 5, 690000, 640000 },          /* INTCAM devfreq_intcam: freq_info initial/max 690000, boot_info 640000 */
 	{ 7, 690000, 630000 },          /* CAM devfreq_cam: initial/max 690000, boot_info 630000 */
 };
+#define BUS_MASK_DEFAULT        0x1a2u
+#define BUS_ID(n)               (n)
+#endif
 #define BUS_PINS        (sizeof(bus_pins) / sizeof(bus_pins[0]))
 static uint32_t bus_top[BUS_DOMAINS_MOST];      /* the APM's fastest level of each domain, kHz (0: not read) */
-static uint32_t bus_max, bus_log = 1, bus_level, bus_mask = 0x1a2, bus_mif_delay = 45;
+static uint32_t bus_max, bus_log = 1, bus_level, bus_mask = BUS_MASK_DEFAULT, bus_mif_delay = 45;
 static bool bus_mif_ready;              /* MIF stepped up already (bus_mif_step()): bus_set() may ask it */  /* bus_level: 0 not set, 1 the boot rates, 2 the top */
 static uint64_t bus_busy_at;
 
@@ -772,7 +810,7 @@ bus_set(bool top, bool quiet)
 		if (top) {
 			want = bus_top[b->index] != 0 && bus_top[b->index] < b->samsung_max ? bus_top[b->index] : b->samsung_max;
 		}
-		e = hakios_acpm_dvfs_set(b->index, want);
+		e = hakios_acpm_dvfs_set(BUS_ID(b->index), want);
 		if (!quiet || e != 0) {
 			bus_say("bus: %s (DVFS %u) asked for %u kHz (%s; the APM's top %u, Samsung's max %u): %d\n",
 			    bus_names[b->index], b->index, want, top ? "the top" : "Samsung's boot rate", bus_top[b->index],
@@ -780,7 +818,11 @@ bus_set(bool top, bool quiet)
 		}
 	}
 	if (!quiet) {
+		extern void hakios_keep(const char *format, ...) __printflike(1, 2);
+
 		bus_say("bus: PLL_MIF %u MHz before, %u MHz after (the memory bus at about half)\n", before, bus_mif_pll_mhz());
+		hakios_keep("bus: %s, mask %#x; PLL_MIF %u MHz (the memory at about half)", top ? "the top" : "the boot rates",
+		    bus_mask, bus_mif_pll_mhz());
 	}
 	bus_level = top ? 2 : 1;
 }
@@ -797,7 +839,7 @@ bus_mif_step(void)
 
 		bus_say("bus: MIF: asking for %u kHz (PLL_MIF %u MHz now)\n", steps[i], bus_mif_pll_mhz());
 		delay(100000);
-		e = hakios_acpm_dvfs_set(0, steps[i]);
+		e = hakios_acpm_dvfs_set(BUS_ID(0), steps[i]);
 		bus_say("bus: MIF: %u kHz asked: %d; PLL_MIF %u MHz\n", steps[i], e, bus_mif_pll_mhz());
 		if (e != 0) {
 			return;

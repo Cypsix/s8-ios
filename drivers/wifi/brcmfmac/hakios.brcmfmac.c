@@ -747,6 +747,7 @@ hakios_brcmfmac_start(void)
 		     (SecureDTGetProperty(node, "device_type", &prop, &size) == kSuccess &&
 		      size >= 8 &&
 		      (strncmp((const char *)prop, "dreamlte", 8) == 0 ||
+		       strncmp((const char *)prop, "dream2lte", 9) == 0 ||
 		       strncmp((const char *)prop, "greatlte", 8) == 0)))) {
 			intx_spi = 345u;
 		}

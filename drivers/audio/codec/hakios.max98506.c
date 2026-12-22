@@ -344,7 +344,7 @@ is_greatlte_dt(void)
 
 	if (SecureDTLookupEntry(NULL, "/arm-io", &node) == kSuccess &&
 	    SecureDTGetProperty(node, "device_type", &prop, &size) == kSuccess && size >= 8) {
-		return strncmp(prop, "greatlte", 8) == 0 || strncmp(prop, "dreamlte", 8) == 0;
+		return strncmp(prop, "greatlte", 8) == 0 || strncmp(prop, "dreamlte", 8) == 0 || strncmp(prop, "dream2lte", 9) == 0;
 	}
 	return false;
 }

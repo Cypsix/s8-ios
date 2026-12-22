@@ -102,6 +102,7 @@
 #include <sys/hakios.exynos_abox.h>
 #include <sys/hakios.exynos_acpm.h>
 #include <sys/hakios.exynos_spi.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -680,6 +681,11 @@ step_clocks(void)
 
 static uint32_t mic_vol = 0x90;
 static bool mic_on;
+static uint32_t ear_enabled;            /* cs47l93_ear=1: the earpiece (OUT3, mono) plays the media sound with the speaker */
+static uint32_t ear_vol = 0x68;         /* cs47l93_ear_vol: OUT3's digital volume, 0x80 0 dB (-12 dB by default, as the headphones) */
+static uint32_t ear_ep = 1;             /* cs47l93_ep: the OUT3 demux (0 HPOUT3's pins, 1 HPOUT4's, the receiver's on this phone) */
+static void ear_state_update(void);
+static char ear_state[128];
 
 static bool
 step_mic(void)
@@ -691,8 +697,14 @@ step_mic(void)
 		return false;
 	}
 	delay(3000);
-	if (!set("MIC_BIAS_CTRL_1 (MICBIAS1 1.8 V, external cap, on)", MIC_BIAS_CTRL_1, 0x8000 | 0x01E0 | 0x000B,
-	    0x8000 | 3u << 5 | 0x0001) ||
+	/*
+	 * MICBIAS1 at 1.8 V. The S9 has an external capacitor on it (EXT_CAP). The Galaxy S8/S8+'s device tree,
+	 * cirrus,micbias1 = <1800 0 1 1 1 1 1 0> (<vout cap disA..D soft bypass>, bindings/mfd/madera.txt): no capacitor,
+	 * soft start on. With EXT_CAP set there, the microphone came as a loud hiss over the voice (15 December 2026).
+	 */
+	if (!set(is_8895 ? "MIC_BIAS_CTRL_1 (MICBIAS1 1.8 V, no external cap, soft start, on)" :
+	    "MIC_BIAS_CTRL_1 (MICBIAS1 1.8 V, external cap, on)", MIC_BIAS_CTRL_1, 0x8000 | 0x01E0 | 0x000B,
+	    is_8895 ? 3u << 5 | 0x0008 | 0x0001 : 0x8000 | 3u << 5 | 0x0001) ||
 	    !set("MIC_BIAS_CTRL_5 (MICBIAS1A on, active discharge)", MIC_BIAS_CTRL_5, 0x0003, 0x0003)) {
 		return false;
 	}
@@ -736,6 +748,10 @@ step_mic(void)
 #define AIF1_RX_ENABLES         0x051A
 #define OUT2LMIX_INPUT_1_SOURCE 0x0690
 #define OUT2RMIX_INPUT_1_SOURCE 0x0698
+#define OUT3LMIX_INPUT_1_SOURCE 0x06A0  /* +1 volume, input 2 at +2/+3 */
+#define OUT3RMIX_INPUT_1_SOURCE 0x06A8
+#define OUTPUT_PATH_CONFIG_3L   0x0420  /* OUT3_MONO 12 (the device tree's cirrus,out-mono for OUT3) */
+#define  OUT3_MONO              0x1000
 #define AIF1TX1MIX_INPUT_1_SOURCE 0x0700
 #define AIF1TX2MIX_INPUT_1_SOURCE 0x0708
 #define SRC_IN3L                0x14
@@ -768,6 +784,18 @@ step_aif(void)
 	    !set("OUT2LMIX volume 1 (0 dB)", OUT2LMIX_INPUT_1_SOURCE + 1, 0x00FE, MIX_0DB) ||
 	    !set("OUT2RMIX source 1 (AIF1RX2)", OUT2RMIX_INPUT_1_SOURCE, 0x00FF, SRC_AIF1RX2) ||
 	    !set("OUT2RMIX volume 1 (0 dB)", OUT2RMIX_INPUT_1_SOURCE + 1, 0x00FE, MIX_0DB) ||
+	    /* the earpiece (cs47l93_ear=1): OUT3 in mono (the device tree's out-mono for OUT3), fed by both
+	     * AIF1RX slots at -6 dB each (0x50: the mixer's [7:1] field, 0x40 is 0 dB) so the mono sum of a
+	     * stereo stream does not clip; the output itself is switched on by ear_power() */
+	    (ear_enabled && !(set("OUT3LMIX source 1 (AIF1RX1)", OUT3LMIX_INPUT_1_SOURCE, 0x00FF, SRC_AIF1RX1) &&
+	    set("OUT3LMIX volume 1 (-6 dB)", OUT3LMIX_INPUT_1_SOURCE + 1, 0x00FE, 0x0050) &&
+	    set("OUT3LMIX source 2 (AIF1RX2)", OUT3LMIX_INPUT_1_SOURCE + 2, 0x00FF, SRC_AIF1RX2) &&
+	    set("OUT3LMIX volume 2 (-6 dB)", OUT3LMIX_INPUT_1_SOURCE + 3, 0x00FE, 0x0050) &&
+	    set("OUT3RMIX source 1 (AIF1RX1)", OUT3RMIX_INPUT_1_SOURCE, 0x00FF, SRC_AIF1RX1) &&
+	    set("OUT3RMIX volume 1 (-6 dB)", OUT3RMIX_INPUT_1_SOURCE + 1, 0x00FE, 0x0050) &&
+	    set("OUT3RMIX source 2 (AIF1RX2)", OUT3RMIX_INPUT_1_SOURCE + 2, 0x00FF, SRC_AIF1RX2) &&
+	    set("OUT3RMIX volume 2 (-6 dB)", OUT3RMIX_INPUT_1_SOURCE + 3, 0x00FE, 0x0050) &&
+	    set("OUTPUT_PATH_CONFIG_3L (OUT3 mono)", OUTPUT_PATH_CONFIG_3L, OUT3_MONO, OUT3_MONO))) ||
 	    !set("AIF1_TX_ENABLES (TX1, TX2)", AIF1_TX_ENABLES, 0x0003, 0x0003) ||
 	    !set("AIF1_RX_ENABLES (RX1, RX2)", AIF1_RX_ENABLES, 0x0003, 0x0003)) {
 		return false;
@@ -779,17 +807,22 @@ step_aif(void)
 
 /* ---- the headphones (cs47l93_hp=1; THE HEADPHONES in the header) ------------------------------------------------------ */
 
-#define OUTPUT_ENABLES_1        0x0400  /* OUT2L_ENA 3, OUT2R_ENA 2 */
+#define OUTPUT_ENABLES_1        0x0400  /* OUT3L_ENA 5, OUT3R_ENA 4, OUT2L_ENA 3, OUT2R_ENA 2, EP_SEL 15 (the OUT3 demux: 0 HPOUT3's pins, 1 HPOUT4's) */
 #define  OUT2_ENA               0x000C
+#define  OUT3_ENA               0x0030
+#define  EP_SEL                 0x8000
 #define OUTPUT_STATUS_1         0x0401
 #define DAC_DIGITAL_VOLUME_2L   0x0419  /* OUT_VU 9, OUT2L_MUTE 8, OUT2L_VOL [7:0] */
 #define DAC_DIGITAL_VOLUME_2R   0x041D
+#define DAC_DIGITAL_VOLUME_3L   0x0421
+#define DAC_DIGITAL_VOLUME_3R   0x0425
 #define  OUT_VU                 0x0200
 #define  OUT_MUTE               0x0100
 #define OUT_UP_MS               6       /* madera_out_ev(): each output of a CS47L92/93 */
 #define OUT_DOWN_MS             1
 
 static bool hp_out;                     /* OUT2 is on */
+static bool ear_out;                    /* OUT3 is on (the earpiece) */
 static bool hp_watching;                /* the jack's thread runs */
 static volatile bool hp_stop;           /* the run ends: the thread stops */
 
@@ -825,6 +858,129 @@ hp_power(bool on)
 	return true;
 }
 
+/* the earpiece (cs47l93_ear=1): OUT3 up or down as OUT2 in hp_power(), with the demux (EP_SEL) set
+ * while OUT3 is off, as madera's demux control does (it must not change under a live output) */
+static bool
+ear_power(bool on)
+{
+	uint16_t status = 0;
+
+	if (on) {
+		if (ear_out) {
+			return true;
+		}
+		if (!set("OUTPUT_ENABLES_1 (EP_SEL, earpiece pins)", OUTPUT_ENABLES_1, EP_SEL, ear_ep ? EP_SEL : 0) ||
+		    !set("DAC_DIGITAL_VOLUME_3L (muted, the volume)", DAC_DIGITAL_VOLUME_3L, 0x01FF, (uint16_t)(OUT_MUTE | ear_vol)) ||
+		    update(DAC_DIGITAL_VOLUME_3R, 0x03FF, (uint16_t)(OUT_VU | OUT_MUTE | ear_vol)) != 0 ||
+		    !set("OUTPUT_ENABLES_1 (OUT3L, OUT3R)", OUTPUT_ENABLES_1, OUT3_ENA, OUT3_ENA)) {
+			(void)update(OUTPUT_ENABLES_1, OUT3_ENA, 0);
+			return false;
+		}
+		delay(2 * OUT_UP_MS * 1000);
+		(void)reg_read(OUTPUT_STATUS_1, &status);
+		(void)update(DAC_DIGITAL_VOLUME_3L, OUT_MUTE, 0);
+		(void)update(DAC_DIGITAL_VOLUME_3R, OUT_VU | OUT_MUTE, OUT_VU);
+		ear_out = true;
+		say("cs47l93: the earpiece: OUT3 on (OUTPUT_STATUS_1 %04x, EP_SEL %u), unmuted at %d.%d dB\n", status, ear_ep,
+		    ((int)ear_vol - 0x80) / 2, (ear_vol & 1) ? 5 : 0);
+		delay(50 * 1000);
+		ear_state_update();
+		say("cs47l93: the earpiece: 50 ms later: %s\n", ear_state);
+	} else {
+		if (!ear_out) {
+			return true;
+		}
+		(void)update(DAC_DIGITAL_VOLUME_3L, OUT_MUTE, OUT_MUTE);
+		(void)update(DAC_DIGITAL_VOLUME_3R, OUT_VU | OUT_MUTE, OUT_VU | OUT_MUTE);
+		(void)update(OUTPUT_ENABLES_1, OUT3_ENA, 0);
+		delay(2 * OUT_DOWN_MS * 1000);
+		(void)reg_read(OUTPUT_STATUS_1, &status);
+		ear_out = false;
+		say("cs47l93: the earpiece: OUT3 muted and off (OUTPUT_STATUS_1 %04x)\n", status);
+	}
+	return true;
+}
+
+/*
+ * The earpiece's settings from user space, while the phone runs (over SSH: sysctl), so that the wiring and the level
+ * are found without a flash each:
+ *   kern.hakios.ear_ep     0 or 1: the OUT3 demux, HPOUT3's pins or HPOUT4's (the boot's cs47l93_ep, 1 by default)
+ *   kern.hakios.ear_vol    OUT3's digital volume, 0x80 (128) 0 dB, 2 a dB (the boot's cs47l93_ear_vol, 0x68: -12 dB)
+ *   kern.hakios.ear_state  what the codec says now: OUTPUT_ENABLES_1, OUTPUT_STATUS_1, OUTPUT_PATH_CONFIG_3L, the volume
+ * A written value is taken within a tenth of a second by the earpiece's thread (OUT3 off, the demux, on again).
+ */
+static int ear_ep_req = -1, ear_vol_req = -1;
+/* cs47l93_ear_cycle=1 (a test): OUT3's pins changed by themselves, HPOUT3 for 5 s, then HPOUT4 for 15 s, over and over,
+ * so that the one the receiver is wired to is heard by the length of the sound, without a way into sysctl */
+static uint32_t ear_cycle;
+static char ear_state[128] = "not running (cs47l93_ear=1 and the codec's steps run it)";
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_INT(_kern_hakios, OID_AUTO, ear_ep, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, &ear_ep_req, 0,
+    "the earpiece's pins: 0 HPOUT3, 1 HPOUT4 (-1: as booted)");
+SYSCTL_INT(_kern_hakios, OID_AUTO, ear_vol, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, &ear_vol_req, 0,
+    "the earpiece's digital volume: 128 is 0 dB, 2 a dB (-1: as booted)");
+SYSCTL_STRING(_kern_hakios, OID_AUTO, ear_state, CTLFLAG_RD | CTLFLAG_LOCKED, ear_state, 0,
+    "the earpiece as the codec reports it");
+
+static void
+ear_state_update(void)
+{
+	uint16_t en = 0, st = 0, path = 0, vol = 0;
+
+	(void)reg_read(OUTPUT_ENABLES_1, &en);
+	(void)reg_read(OUTPUT_STATUS_1, &st);
+	(void)reg_read(OUTPUT_PATH_CONFIG_3L, &path);
+	(void)reg_read(DAC_DIGITAL_VOLUME_3L, &vol);
+	snprintf(ear_state, sizeof(ear_state), "on=%d ep=%u vol=0x%x (%d dB) ENABLES_1=%04x STATUS_1=%04x PATH_3L=%04x VOL_3L=%04x",
+	    ear_out, ear_ep, ear_vol, ((int)ear_vol - 0x80) / 2, en, st, path, vol);
+}
+
+static void
+ear_thread(__unused void *arg, __unused wait_result_t result)
+{
+	unsigned tick = 0, cycle_ticks = 0;
+
+	say("cs47l93: the earpiece: kern.hakios.ear_ep / ear_vol watched (%s)%s\n", ear_state,
+	    ear_cycle ? "; cycle test: HPOUT3 5 s, HPOUT4 15 s" : "");
+	while (!hp_stop) {
+		delay_for_interval(100, NSEC_PER_MSEC);
+		if (!powered || busy) {
+			continue;
+		}
+		if ((ear_ep_req == 0 || ear_ep_req == 1) && (uint32_t)ear_ep_req != ear_ep) {
+			bool was = ear_out;
+
+			say("cs47l93: the earpiece: OUT3's pins from %s to %s (kern.hakios.ear_ep)\n", ear_ep ? "HPOUT4" : "HPOUT3",
+			    ear_ep_req ? "HPOUT4" : "HPOUT3");
+			if (was) {
+				(void)ear_power(false);
+			}
+			(void)update(OUTPUT_ENABLES_1, EP_SEL, ear_ep_req ? EP_SEL : 0);   /* (while OUT3 is off) */
+			ear_ep = (uint32_t)ear_ep_req;
+			if (was) {
+				(void)ear_power(true);
+			}
+			ear_state_update();
+		}
+		if (ear_vol_req >= 0 && ear_vol_req <= 0xBF && (uint32_t)ear_vol_req != ear_vol) {
+			ear_vol = (uint32_t)ear_vol_req;
+			(void)update(DAC_DIGITAL_VOLUME_3L, 0x00FF, (uint16_t)ear_vol);
+			(void)update(DAC_DIGITAL_VOLUME_3R, 0x02FF, (uint16_t)(OUT_VU | ear_vol));
+			say("cs47l93: the earpiece: volume 0x%x, %d dB (kern.hakios.ear_vol)\n", ear_vol, ((int)ear_vol - 0x80) / 2);
+			ear_state_update();
+		}
+		if (ear_cycle && ear_out && ++cycle_ticks >= (ear_ep ? 150u : 50u)) {
+			cycle_ticks = 0;
+			ear_ep_req = ear_ep ? 0 : 1;
+			say("cs47l93: the earpiece: cycle test: now %s for %u s\n", ear_ep_req ? "HPOUT4" : "HPOUT3", ear_ep_req ? 15u : 5u);
+		}
+		if (++tick % 10 == 0) {
+			ear_state_update();
+		}
+	}
+	thread_terminate(current_thread());
+}
+
 /* the jack's new state: ABOX before OUT2 going in, OUT2 before ABOX going out */
 static bool
 hp_jack(bool in)
@@ -833,6 +989,9 @@ hp_jack(bool in)
 
 	say("cs47l93: the jack: %s\n", in ? "something plugged in" : "pulled out");
 	if (in) {
+		if (ear_out) {
+			(void)ear_power(false);        /* the earpiece yields to the headphones */
+		}
 		routed = hakios_abox_headphones(true);
 		if (!routed) {
 			say("cs47l93: the headphones: ABOX did not take iOS's sound to UAIF0 (abox=8 not running?): OUT2 stays off\n");
@@ -845,6 +1004,9 @@ hp_jack(bool in)
 			(void)hp_power(false);
 		}
 		(void)hakios_abox_headphones(false);
+		if (ear_enabled && !ear_out) {
+			(void)ear_power(true);         /* the earpiece takes the sound back with the speaker */
+		}
 	}
 	hakios_audio_set_route(in, routed);
 	return routed;
@@ -904,6 +1066,18 @@ run(void)
 		}
 	}
 	say("cs47l93: the first %u step%s done\n", step - 1, step == 2 ? "" : "s");
+	if (ear_enabled && step > STEPS && !ear_out && !jack_in) {
+		(void)ear_power(true);          /* with nothing plugged in, the earpiece plays with the speaker */
+	}
+	if (ear_enabled && step > STEPS) {
+		static bool ear_watching;
+		thread_t thread;
+
+		if (!ear_watching && kernel_thread_start(ear_thread, NULL, &thread) == KERN_SUCCESS) {
+			ear_watching = true;
+			thread_deallocate(thread);
+		}
+	}
 	if (hp_enabled && step > STEPS && !hp_watching) {
 		thread_t thread;
 
@@ -1079,10 +1253,10 @@ cs47l93_init(void)
 	unsigned int dt_size = 0;
 	bool is_8895_dt = (SecureDTLookupEntry(NULL, "/arm-io", &dt_node) == kSuccess &&
 	    SecureDTGetProperty(dt_node, "device_type", &dt_prop, &dt_size) == kSuccess && dt_size >= 8 &&
-	    (strncmp(dt_prop, "greatlte", 8) == 0 || strncmp(dt_prop, "dreamlte", 8) == 0));
+	    (strncmp(dt_prop, "greatlte", 8) == 0 || strncmp(dt_prop, "dreamlte", 8) == 0 || strncmp(dt_prop, "dream2lte", 9) == 0));
 
 	if (is_8895_dt || (PE_parse_boot_arg_str("loader_platform", plat, sizeof(plat)) &&
-	    (strcmp(plat, "greatlte") == 0 || strcmp(plat, "dreamlte") == 0))) {
+	    (strcmp(plat, "greatlte") == 0 || strcmp(plat, "dreamlte") == 0 || strcmp(plat, "dream2lte") == 0))) {
 		is_8895 = true;
 		ldo_1v8 = 0x5D;                 /* S2MPS17 LDO32 */
 		ldo_1v2 = 0x5E;                 /* S2MPS17 LDO33 */
@@ -1113,6 +1287,14 @@ cs47l93_init(void)
 	PE_parse_boot_argn("cs47l93_hp", &hp_enabled, sizeof(hp_enabled));
 	if (PE_parse_boot_argn("cs47l93_hp_vol", &div, sizeof(div)) && div <= 0x80) {
 		hp_vol = div;           /* OUT2's digital volume: 0x80 is 0 dB, 0.5 dB a step; never above 0 dB here */
+	}
+	PE_parse_boot_argn("cs47l93_ear", &ear_enabled, sizeof(ear_enabled));
+	PE_parse_boot_argn("cs47l93_ear_cycle", &ear_cycle, sizeof(ear_cycle));
+	if (PE_parse_boot_argn("cs47l93_ear_vol", &div, sizeof(div)) && div <= 0x98) {     /* (up to +12 dB: OUT3 takes L+R at -6 dB each) */
+		ear_vol = div;          /* OUT3's digital volume, as hp_vol */
+	}
+	if (PE_parse_boot_argn("cs47l93_ep", &div, sizeof(div)) && div <= 1) {
+		ear_ep = div;           /* the OUT3 demux: 0 HPOUT3's pins, 1 HPOUT4's (the receiver's here) */
 	}
 	if (hp_enabled) {
 		hakios_audio_set_route(false, false);   /* a jack is known here: the plug-in's speaker gets one (its state follows) */

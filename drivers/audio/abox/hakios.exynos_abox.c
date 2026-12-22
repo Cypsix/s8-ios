@@ -167,6 +167,9 @@
 
 extern void hakios_keep(const char *format, ...) __printflike(1, 2);
 #include <vm/vm_kern.h>
+#if __has_include(<vm/vm_kern_xnu.h>)	/* xnu-12377 (ios-27): kmem_alloc_contig and its flags are declared here */
+#include <vm/vm_kern_xnu.h>
+#endif
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
@@ -238,6 +241,9 @@ say(const char *format, ...)
 #define PERIODS                 8u
 #define RING_BYTES              (PERIODS * PERIOD_BYTES)
 #define AREA_BYTES              (256u * 1024u)
+#define EAR_RING_OFF            (64u * 1024u)   /* the earpiece's ring (RDMA1), in the same area, below 4 GB */
+#define R1(reg)                 (ABOX_RDMA(1) + (reg))
+static bool ear_dma;                            /* RDMA1 runs for the earpiece (abox_ear=1): fill_period() fills both rings */
 #define BYTES_PER_SECOND        (HAKIOS_ABOX_RATE * FRAME_BYTES)
 #define DMA_STOP_US             40000u          /* abox.h ABOX_DMA_TIMEOUT_NS */
 #define FIFO_FLUSH_US           1000u           /* abox_rdma_hw_free(): 600-1200 us between RDMA and UAIF stopping */
@@ -676,7 +682,7 @@ step_clocks(void)
 			}
 		}
 		(void)poke_bits(&cmu, "PLL_CON0 (off)", CMU_PLL_CON0, PLL_ENABLE, 0);
-		(void)poke_bits(&cmu, "PLL_LOCKTIME", CMU_PLL_LOCKTIME, 0xFFFFF, PLL_AUD_P * PLL_AUD_LOCK);
+		(void)poke_bits(&cmu, "PLL_LOCKTIME", CMU_PLL_LOCKTIME, 0xFFFFF, PLL_AUD_P * (is_8895 ? 1500u : PLL_AUD_LOCK));  /* the 8895's PLL_1061X: 1500 */
 		(void)poke_bits(&cmu, "PLL_CON3 (K)", cmu_pll_con3, 0xFFFF, PLL_AUD_K);
 		(void)poke_bits(&cmu, "PLL_CON0 (M P S, on)", CMU_PLL_CON0, 0x03FF3F07 | PLL_MUX_SEL | PLL_ENABLE,
 		    want | PLL_MUX_SEL | PLL_ENABLE);
@@ -785,6 +791,17 @@ uaif1_ctrl1(void)
  * moves, it is that.) At 1.536 MHz BCLK changes more often than the bus can look; LRCLK, 48 kHz, should change about
  * twice every 21 us looked at.
  */
+/*
+ * UAIF0, the codec's link. The S9's is taken on BCLK's other edge (BCLK_POLARITY clear). The Galaxy S8/S8+'s
+ * (exynos8895_madera.c: UAIF0 SND_SOC_DAIFMT_I2S | NB_NF | CBS_CFS, which abox.c's set_fmt makes BCLK_POLARITY 1) on
+ * the same edge as UAIF1: with it clear, the microphone came as a loud hiss over the voice (15 December 2026).
+ */
+static uint32_t
+uaif0_ctrl1(void)
+{
+	return is_8895 ? uaif1_ctrl1() : uaif1_ctrl1() & ~UAIF_BCLK_POLARITY;
+}
+
 static void
 pins_toggle(const char *when)
 {
@@ -1218,6 +1235,10 @@ fill_period(uint32_t p, enum source source)
 	}
 	memcpy((void *)(area + p * PERIOD_BYTES), period_buf, PERIOD_BYTES);
 	FlushPoC_DcacheRegion(area + p * PERIOD_BYTES, PERIOD_BYTES);
+	if (ear_dma) {
+		memcpy((void *)(area + EAR_RING_OFF + p * PERIOD_BYTES), period_buf, PERIOD_BYTES);
+		FlushPoC_DcacheRegion(area + EAR_RING_OFF + p * PERIOD_BYTES, PERIOD_BYTES);
+	}
 }
 
 /* tenths of a dB as text */
@@ -1248,10 +1269,28 @@ static uint32_t clock_writes[3];        /* PLL_CON0, DIV AUDIF, DIV UAIF1 as lef
 /* the microphone for iOS and the headphones, followed from step 8's loop (their section is after the capture's) */
 static void follow_input(void);
 static void follow_headphones(void);
+static bool ear_prepare(void);
+static void ear_start(void);
+static void ear_stop(void);
 static volatile bool hp_on;                     /* iOS's sound goes to UAIF0 (the codec, the headphones), not to UAIF1 */
 static volatile uint32_t hp_want;
 static bool live;                               /* WDMA1 runs for iOS */
-static uint32_t mic_for_ios;                    /* abox_mic: /dev/hakios-mic, fed through WDMA1 while iOS listens */
+static uint32_t mic_for_ios;
+static uint32_t ear_enabled;                    /* abox_ear=1: the earpiece (the codec's OUT3) gets its own copy of the sound: RDMA1 -> SIFS2 -> UAIF0 (ear_prepare) */
+static bool ear_on;                             /* UAIF0's speaker side is routed for the earpiece */
+/*
+ * The earpiece's own copy of the sound (abox_ear=1): RDMA1 reads a second ring, filled with the same periods at the
+ * same places as RDMA0's (fill_period), through SPUS chain 1 to SIFS2 and from there to UAIF0, the codec's AIF1. One
+ * SIF feeding two UAIFs (the first way, 18 December 2026) gave each half the samples: the bottom speaker high and
+ * broken, the earpiece nothing. Each UAIF has its own SIF here, and both run off the same AUDIF clock.
+ */
+static uint32_t ear_route_was, ear_spus0_was, ear_spus1_was;
+/*
+ * abox_mic_flip: the Galaxy S8+'s samples came with their top bit inverted (15 December 2026: a loud hiss in silence, the
+ * level falling when the phone was tapped, as a sign bit flipped makes it), so on the Exynos 8895 the top bit is turned
+ * back (0x8000, the default there); abox_mic_flip=0 takes them as they come.
+ */
+static int16_t mic_sign_flip;                    /* abox_mic: /dev/hakios-mic, fed through WDMA1 while iOS listens */
 static uint32_t boot_tone;                      /* abox_tone: with abox=8, step 7's tone at boot too */
 
 static bool
@@ -1285,12 +1324,16 @@ stream_start(void)
 	clock_writes[0] = rd(&cmu, CMU_PLL_CON0);
 	clock_writes[1] = rd(&cmu, CMU_DIV_AUDIF);
 	clock_writes[2] = rd(&cmu, cmu_div_uaif);
+	if (ear_enabled && step >= 8 && !ear_prepare()) {
+		say("abox: 8: the earpiece's path (RDMA1, UAIF0) could not be set up: the bottom speaker plays alone\n");
+	}
 	say("abox: %u: about to start: UAIF1 first, then RDMA0 (%s), Samsung's order for these links\n", step, dma->name);
 	(void)peek(&abox, "UAIF1_STATUS", ABOX_UAIF_STATUS(uaif_idx));
 	uaif1_enable(true);
 	if (!dma->start()) {
 		return false;
 	}
+	ear_start();
 	for (int i = 0; i < 10; i++) {
 		spin_us(1000);
 		(void)dma->position(&bytes, &s[i]);
@@ -1308,6 +1351,7 @@ stream_stop(void)
 {
 	say("abox: %u: stopping: the amplifiers, then RDMA0, then UAIF1 (Samsung's order)\n", step);
 	amps_stop();
+	ear_stop();
 	if (rdma_on && !dma->stop()) {
 		area_kept = true;
 		say("abox: %u: RDMA0 may still read the ring: its memory is never given back in this run\n", step);
@@ -1689,7 +1733,7 @@ uaif0_prepare(void)
 		(void)poke_bits(&pmu, "PAD_RETENTION_ABOX_OPTION", PMU_PAD_RETENTION_ABOX, PMU_PAD_RELEASE, PMU_PAD_RELEASE);
 		(void)poke_bits(&pmu, "GPIO_MODE_ABOX_SYS_PWR_REG", PMU_GPIO_MODE_ABOX, 1, 1);
 	}
-	(void)poke(&abox, "UAIF0_CTRL1", ABOX_UAIF_CTRL1(0), uaif1_ctrl1() & ~UAIF_BCLK_POLARITY);
+	(void)poke(&abox, "UAIF0_CTRL1", ABOX_UAIF_CTRL1(0), uaif0_ctrl1());
 	(void)poke_bits(&abox, "UAIF0_CTRL0 (master, DATA_MODE 1, IRQ_MODE 0)", ABOX_UAIF_CTRL0(0),
 	    UAIF_MODE_MASTER | UAIF_DATA_MODE | UAIF_IRQ_MODE, UAIF_MODE_MASTER | UAIF_DATA_MODE);
 	(void)poke_bits(&abox, "SYSPOWER_CTRL (DRAM on)", ABOX_SYSPOWER_CTRL, 1, 1);
@@ -1707,6 +1751,114 @@ uaif0_release(void)
 		(void)poke_bits(&gpio, "gpb0 CON (idle)", GPIO_GPB0 + GPIO_CON, UAIF0_PINS_MASK, 0);
 		rec_pins_set = false;
 	}
+}
+
+/*
+ * The earpiece (abox_ear=1, the Galaxy S8/S8+ top speaker), its own path: RDMA1 (the second ring) -> SPUS chain 1, no
+ * ASRC -> SIFS2 (SPUS_CTRL0 [7:4] OUT 2, SPUS_CTRL1 SIFS_OUT2_SEL [21:19] = 1) -> UAIF0's speaker side (ROUTE_CTRL0
+ * [3:0] = 3) -> the codec's AIF1RX -> OUT3 (hakios.cs47l93.c). Prepared before the streams start, started right after
+ * RDMA0 (the same clock: the two rings stay a few microseconds apart), stopped before it. If RDMA1 does not run, all
+ * of it is undone and the bottom speaker plays alone, as without abox_ear.
+ */
+static bool
+ear_prepare(void)
+{
+	uint64_t pa = area_pa + EAR_RING_OFF;
+	uint32_t ctrl0;
+
+	if (ear_dma || !uaif0_prepare()) {
+		return ear_dma;
+	}
+	say("abox: 8: earpiece: about to program RDMA1 (the second ring at %#llx) -> SPUS chain 1 -> SIFS2 -> UAIF0\n", pa);
+	ctrl0 = rd(&abox, R1(RDMA_CTRL0));
+	if (ctrl0 & RDMA_ENABLE) {
+		(void)poke(&abox, "RDMA1_CTRL0 (off first)", R1(RDMA_CTRL0), ctrl0 & ~RDMA_ENABLE);
+	}
+	(void)poke(&abox, "RDMA1_BUF_STR", R1(RDMA_BUF_STR), (uint32_t)pa);
+	(void)poke(&abox, "RDMA1_BUF_END", R1(RDMA_BUF_END), (uint32_t)(pa + RING_BYTES));
+	(void)poke(&abox, "RDMA1_BUF_OFFSET", R1(RDMA_BUF_OFFSET), PERIOD_BYTES);
+	(void)poke(&abox, "RDMA1_STR_POINT", R1(RDMA_STR_POINT), (uint32_t)pa);
+	(void)poke_bits(&abox, "RDMA1_VOL_FACTOR (unity)", R1(RDMA_VOL_FACTOR), RDMA_VOL_MASK, 0x800000);
+	/* RDMA0's CTRL0 as bypass_prepare() left it (format, burst, BUF_UPDATE), ENABLE off */
+	(void)poke(&abox, "RDMA1_CTRL0 (as RDMA0's, off)", R1(RDMA_CTRL0), rd(&abox, R0(RDMA_CTRL0)) & ~RDMA_ENABLE);
+	if (rd(&abox, R1(RDMA_BUF_STR)) != (uint32_t)pa) {
+		say("abox: 8: earpiece: RDMA1 did not take the ring: the bottom speaker plays alone\n");
+		return false;
+	}
+	/* RDMA1's sample bank after RDMA0's (512 bytes at 0): 512 bytes at 512 */
+	if ((rd(&abox, ABOX_SPUS_SBANK_RDMA(1)) & SBANK_SIZE_MASK) == 0) {
+		(void)poke(&abox, "SPUS_SBANK_RDMA1 (512 bytes at 512)", ABOX_SPUS_SBANK_RDMA(1), (512u / 16) << SBANK_SIZE_SHIFT | 512u);
+	}
+	ear_spus0_was = rd(&abox, ABOX_SPUS_CTRL0);
+	ear_spus1_was = rd(&abox, ABOX_SPUS_CTRL1);
+	ear_route_was = rd(&abox, ABOX_ROUTE_CTRL0) & 0xFu;
+	(void)poke_bits(&abox, "SPUS_CTRL0 (chain 1: RDMA1, no ASRC, out to SIFS2)", ABOX_SPUS_CTRL0, SPUS_CHAIN_MASK << 4,
+	    (2u << 1) << 4);
+	(void)poke_bits(&abox, "SPUS_CTRL1 (SIFS2 from OUT1)", ABOX_SPUS_CTRL1, 7u << 19, 1u << 19);
+	(void)poke_bits(&abox, "SPUS_CTRL3 (SIFS2_FLUSH)", ABOX_SPUS_CTRL3, 1u << 1, 1u << 1);
+	(void)poke_bits(&abox, "ROUTE_CTRL0 (UAIF0 SPK from SIFS2, earpiece)", ABOX_ROUTE_CTRL0, 0xFu, 3u);
+	(void)poke_bits(&abox, "UAIF0_CTRL0 (SPK_ENABLE, earpiece)", ABOX_UAIF_CTRL0(0), UAIF_SPK_ENABLE, UAIF_SPK_ENABLE);
+	uaif0_on = true;
+	ear_on = true;
+	ear_dma = true;                 /* from here fill_period() fills both rings */
+	return true;
+}
+
+static void
+ear_undo(void)
+{
+	(void)poke_bits(&abox, "UAIF0_CTRL0 (SPK_ENABLE off, earpiece)", ABOX_UAIF_CTRL0(0), UAIF_SPK_ENABLE, 0);
+	spin_us(FIFO_FLUSH_US);
+	(void)poke_bits(&abox, "ROUTE_CTRL0 (UAIF0 SPK as it was)", ABOX_ROUTE_CTRL0, 0xFu, ear_route_was);
+	(void)poke_bits(&abox, "SPUS_CTRL0 (chain 1 as it was)", ABOX_SPUS_CTRL0, SPUS_CHAIN_MASK << 4, ear_spus0_was);
+	(void)poke_bits(&abox, "SPUS_CTRL1 (SIFS2's source as it was)", ABOX_SPUS_CTRL1, 7u << 19, ear_spus1_was);
+	ear_dma = false;
+	ear_on = false;
+}
+
+/* RDMA1 on right after RDMA0; checked over 10 ms: undone if it does not run */
+static void
+ear_start(void)
+{
+	uint32_t s[10];
+
+	if (!ear_dma) {
+		return;
+	}
+	(void)poke_bits(&abox, "RDMA1_CTRL0 (ENABLE)", R1(RDMA_CTRL0), RDMA_ENABLE, RDMA_ENABLE);
+	for (int i = 0; i < 10; i++) {
+		spin_us(1000);
+		s[i] = rd(&abox, R1(rdma_status_off));
+	}
+	say("abox: 8: earpiece: RDMA1 STATUS each ms: %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x; RDMA0 %#x; UAIF0_STATUS %#x\n",
+	    s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], rd(&abox, R0(rdma_status_off)),
+	    rd(&abox, ABOX_UAIF_STATUS(0)));
+	if ((s[9] & RDMA_PROGRESS) == 0 || s[9] == s[0]) {
+		say("abox: 8: earpiece: RDMA1 does not run: undone, the bottom speaker plays alone\n");
+		(void)poke_bits(&abox, "RDMA1_CTRL0 (ENABLE off)", R1(RDMA_CTRL0), RDMA_ENABLE, 0);
+		ear_undo();
+		return;
+	}
+	say("abox: 8: earpiece: RDMA1 -> SIFS2 -> UAIF0 runs with RDMA0 -> SIFS1 -> UAIF%u: both speakers play, each its own copy\n",
+	    uaif_idx);
+}
+
+static void
+ear_stop(void)
+{
+	uint64_t took;
+	bool stopped;
+
+	if (!ear_dma) {
+		return;
+	}
+	(void)poke_bits(&abox, "RDMA1_CTRL0 (ENABLE off)", R1(RDMA_CTRL0), RDMA_ENABLE, 0);
+	stopped = wait_bits(&abox, R1(RDMA_CTRL0), RDMA_ENABLE, 0, DMA_STOP_US, &took);
+	say("abox: earpiece: RDMA1 %s after %llu us\n", stopped ? "stopped" : "has NOT said it stopped", took);
+	if (!stopped) {
+		area_kept = true;
+	}
+	ear_undo();
 }
 
 static bool
@@ -1761,7 +1913,9 @@ rec_stop(void)
 
 	if (uaif0_on) {
 		(void)poke_bits(&abox, "UAIF0_CTRL0 (MIC_ENABLE off)", ABOX_UAIF_CTRL0(0), UAIF_MIC_ENABLE, 0);
-		uaif0_on = false;
+		if (!ear_on) {
+			uaif0_on = false;       /* the earpiece keeps UAIF0 prepared (abox_ear) */
+		}
 	}
 	if (wdma_on) {
 		(void)poke_bits(&abox, "WDMA1_CTRL0 (ENABLE off)", W1(RDMA_CTRL0), RDMA_ENABLE, 0);
@@ -1770,8 +1924,8 @@ rec_stop(void)
 		    rd(&abox, W1(rdma_status_off)));
 		wdma_on = !stopped;
 	}
-	if (!hp_on) {
-		uaif0_release();        /* (the headphones keep UAIF0 while they have the sound) */
+	if (!hp_on && !ear_on) {
+		uaif0_release();        /* (the headphones and the earpiece keep UAIF0 while they have the sound) */
 	}
 }
 
@@ -1947,7 +2101,26 @@ live_stop(const char *why)
 static void
 live_follow(void)
 {
-	uint32_t status = rd(&abox, W1(rdma_status_off)), pos = (RDMA_RBUF_OFFSET(status) + RDMA_RBUF_CNT(status)) & ~3u;
+	uint32_t status = rd(&abox, W1(rdma_status_off)), offset = RDMA_RBUF_OFFSET(status), pos;
+
+	/*
+	 * The Exynos 8895's WDMA reports an RBUF_OFFSET that is not always at a period's start: Samsung's abox_wdma_pointer()
+	 * (8895 kernel, sound/soc/samsung/abox/abox_wdma.c) takes it down to the highest period start whose bits it holds
+	 * before adding RBUF_CNT. Without that, on the Galaxy S8+, the microphone came as a loud hiss over the voice,
+	 * growing (15 December 2026): samples were taken from the wrong part of the ring.
+	 */
+	if (is_8895) {
+		int32_t buffer = REC_RING_BYTES;
+
+		while ((offset % REC_PERIOD_BYTES) != 0 && buffer >= 0) {
+			buffer -= REC_PERIOD_BYTES;
+			if (buffer >= 0 && ((uint32_t)buffer & offset) == offset) {
+				offset = (uint32_t)buffer;
+			}
+		}
+	}
+	pos = (offset + RDMA_RBUF_CNT(status)) & ~3u;
+	pos = pos == REC_RING_BYTES ? 0 : pos;
 
 	if (pos >= REC_RING_BYTES) {
 		say("abox: mic: WDMA1's position %#x is outside the ring (STATUS %#x): stopping\n", pos, status);
@@ -1962,7 +2135,7 @@ live_follow(void)
 		bytes = bytes > sizeof(live_mono) * 2 ? (uint32_t)sizeof(live_mono) * 2 : bytes;
 		frames = bytes / FRAME_BYTES;
 		for (uint32_t i = 0; i < frames; i++) {
-			int32_t v = stereo[2 * i];
+			int32_t v = (int16_t)(stereo[2 * i] ^ mic_sign_flip);
 			uint32_t a = (uint32_t)(v < 0 ? -v : v);
 
 			live_mono[i] = (int16_t)v;
@@ -2044,6 +2217,13 @@ follow_headphones(void)
 	if ((hp_want != 0) == hp_on) {
 		return;
 	}
+	if (hp_want && ear_dma) {
+		say("abox: headphones: UAIF0 already has the sound (the earpiece's RDMA1): the amplifiers stop, UAIF%u keeps "
+		    "clocking so that RDMA0 runs on\n", uaif_idx);
+		amps_stop();
+		hp_on = true;
+		return;
+	}
 	if (hp_want) {
 		say("abox: headphones: iOS's sound to UAIF0 (the codec's AIF1) instead of the amplifiers\n");
 		amps_stop();
@@ -2066,10 +2246,17 @@ follow_headphones(void)
 		    (route >> route_uaif_shift) & 0xFu);
 		(void)poke_bits(&abox, "UAIF0_CTRL0 (SPK_ENABLE)", ABOX_UAIF_CTRL0(0), UAIF_SPK_ENABLE, UAIF_SPK_ENABLE);
 		hp_on = true;
+	} else if (ear_dma) {
+		hp_on = false;          /* (UAIF%u was never stopped; the amplifiers start again when iOS plays) */
+		say("abox: headphones: the sound is the speakers' again\n");
 	} else {
-		(void)poke_bits(&abox, "UAIF0_CTRL0 (SPK_ENABLE off)", ABOX_UAIF_CTRL0(0), UAIF_SPK_ENABLE, 0);
-		spin_us(FIFO_FLUSH_US);
-		(void)poke_bits(&abox, "ROUTE_CTRL0 (UAIF0 SPK as it was)", ABOX_ROUTE_CTRL0, 0xFu, hp_route_was);
+		if (!ear_on) {
+			(void)poke_bits(&abox, "UAIF0_CTRL0 (SPK_ENABLE off)", ABOX_UAIF_CTRL0(0), UAIF_SPK_ENABLE, 0);
+			spin_us(FIFO_FLUSH_US);
+			(void)poke_bits(&abox, "ROUTE_CTRL0 (UAIF0 SPK as it was)", ABOX_ROUTE_CTRL0, 0xFu, hp_route_was);
+		} else {
+			say("abox: headphones: UAIF0's speaker side stays routed (the earpiece, abox_ear=1)\n");
+		}
 		if (is_8895) {
 			(void)poke_bits(&abox, "UAIF4_CTRL0 (SPK_ENABLE on again)", ABOX_UAIF_CTRL0(uaif_idx),
 			    UAIF_SPK_ENABLE, UAIF_SPK_ENABLE);
@@ -2215,7 +2402,7 @@ hakios_exynos_abox_init(void)
 		unsigned int psize = 0;
 		bool greatlte = (SecureDTLookupEntry(NULL, "/arm-io", &node) == kSuccess &&
 		    SecureDTGetProperty(node, "device_type", &prop, &psize) == kSuccess &&
-		    psize >= 8 && (strncmp(prop, "greatlte", 8) == 0 || strncmp(prop, "dreamlte", 8) == 0));
+		    psize >= 8 && (strncmp(prop, "greatlte", 8) == 0 || strncmp(prop, "dreamlte", 8) == 0 || strncmp(prop, "dream2lte", 9) == 0));
 		if (greatlte) {
 			is_8895 = true;
 			pmu.pa = 0x16480000u;
@@ -2276,6 +2463,13 @@ hakios_exynos_abox_init(void)
 	PE_parse_boot_argn("abox_rdma_fmt", &rdma_fmt, sizeof(rdma_fmt));
 	PE_parse_boot_argn("abox_ring_pa", &ring_pa, sizeof(ring_pa));
 	PE_parse_boot_argn("abox_mic", &mic_for_ios, sizeof(mic_for_ios));
+	PE_parse_boot_argn("abox_ear", &ear_enabled, sizeof(ear_enabled));
+	{
+		uint32_t flip = is_8895 ? 1u : 0u;
+
+		(void)PE_parse_boot_argn("abox_mic_flip", &flip, sizeof(flip));
+		mic_sign_flip = flip ? (int16_t)0x8000 : 0;
+	}
 	PE_parse_boot_argn("abox_tone", &boot_tone, sizeof(boot_tone));
 	busy = 1;
 	if (kernel_thread_start(abox_thread, NULL, &thread) == KERN_SUCCESS) {

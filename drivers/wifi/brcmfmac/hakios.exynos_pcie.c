@@ -1118,6 +1118,7 @@ hakios_exynos_pcie_init(void)
 		     (SecureDTGetProperty(node, "device_type", &prop, &size) == kSuccess &&
 		      size >= 8 &&
 		      (strncmp((const char *)prop, "dreamlte", 8) == 0 ||
+		       strncmp((const char *)prop, "dream2lte", 9) == 0 ||
 		       strncmp((const char *)prop, "greatlte", 8) == 0)))) {
 			is_8895 = true;
 		}

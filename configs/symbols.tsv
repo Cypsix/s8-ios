@@ -549,6 +549,14 @@ SOUND_SECS	arg	sound_secs	Audio and battery	k	hakios.sound.c
 SPEAKER_PROBE	arg	speaker_probe	Audio and battery	k	hakios.speaker.c	reads registers and nothing else: the pins, the power names (below)
 SPLASH	arg	splash	Loader	kl	loader.c,scion_splash.c	
 SPLASH_LINES	arg	splash_lines	User space	k	scion_splash.c	
+STM_FTS	arg	stm_fts	Touch and buttons	k	hakios.stm_fts.c	
+STM_FTS_CAL	arg	stm_fts_cal	Touch and buttons	k	hakios.stm_fts.c	
+STM_FTS_IPCLK	arg	stm_fts_ipclk	Touch and buttons	k	hakios.stm_fts.c	
+STM_FTS_POWER	arg	stm_fts_power	Touch and buttons	k	hakios.stm_fts.c	
+STM_FTS_PRI	arg	stm_fts_pri	Touch and buttons	k	hakios.stm_fts.c	
+STM_FTS_RS	arg	stm_fts_rs	Touch and buttons	k	hakios.stm_fts.c	
+STM_FTS_STEPS	arg	stm_fts_steps	Touch and buttons	k	hakios.stm_fts.c	
+STM_FTS_TRACE	arg	stm_fts_trace	Touch and buttons	k	hakios.stm_fts.c	
 SURF_CLEAR	arg	surf_clear	GPU and display	k	MiniIOSurface.cpp	kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes)
 SURF_WRAP	arg	surf_wrap	GPU and display	k	MiniIOSurface.cpp	surfaces around the client's pictures refused, as before methodWrapClientImage (for comparing)
 SURFTRACE	arg	surftrace	GPU and display	k	MiniIOSurface.cpp	log the first N surfaces created (default 24)

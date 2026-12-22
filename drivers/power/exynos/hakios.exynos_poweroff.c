@@ -87,14 +87,37 @@ hakios_exynos_power_off(const char *who, int (*say_as)(const char *, ...))
 {
 	int charger = 1;
 
-	if (!read_int("kern.hakios.battery_charger_present", &charger) || charger) {
+	{
+		char plat[24] = "";
+		extern int hakios_max77705_external __attribute__((weak));
+
+		(void)PE_parse_boot_arg_str("loader_platform", plat, sizeof(plat));
+		if (strcmp(plat, "dream2lte") == 0 && &hakios_max77705_external != NULL) {
+			charger = hakios_max77705_external;     /* the S8+'s charger driver (-1: never read: as attached) */
+			if (charger != 0) {
+				say_as("%s: a charger is attached or not known (%d): the loader's way\n", who, charger);
+				return false;
+			}
+		} else if (!read_int("kern.hakios.battery_charger_present", &charger) || charger) {
+			say_as("%s: a charger is attached or not known (%d): the loader's way\n", who, charger);
+			return false;
+		}
+	}
+	if (0) {
 		say_as("%s: a charger is attached or not known (%d): the loader's way\n", who, charger);
 		return false;
 	}
-	vm_offset_t pmu = ml_io_map(PMU_PA + (PMU_PS_HOLD_CONTROL & ~0xfffu), 0x1000);
+	char platform[24] = "";
+	uint32_t pmu_pa = PMU_PA;
+
+	(void)PE_parse_boot_arg_str("loader_platform", platform, sizeof(platform));
+	if (strcmp(platform, "dream2lte") == 0 || strcmp(platform, "greatlte") == 0) {
+		pmu_pa = 0x16480000u;   /* Exynos 8895: system-controller@16480000 (exynos8895.dtsi); PS_HOLD_CONTROL the same 0x330C */
+	}
+	vm_offset_t pmu = ml_io_map(pmu_pa + (PMU_PS_HOLD_CONTROL & ~0xfffu), 0x1000);
 
 	if (pmu == 0) {
-		say_as("%s: cannot map the PMU at %#x: the loader's way\n", who, PMU_PA);
+		say_as("%s: cannot map the PMU at %#x: the loader's way\n", who, pmu_pa);
 		return false;
 	}
 	volatile uint32_t *ps_hold = (volatile uint32_t *)(pmu + (PMU_PS_HOLD_CONTROL & 0xfffu));
@@ -118,7 +141,7 @@ hakios_exynos_halt_off(boolean_t reboot)
 
 		/* the Note9 (the S9's SoC, PMU and panel): on by default, its boot line has no room for halt_off=1 */
 		(void)PE_parse_boot_arg_str("loader_platform", platform, sizeof(platform));
-		level = strcmp(platform, "crownlte") == 0 ? 1 : 0;
+		level = strcmp(platform, "crownlte") == 0 ? 1 : strcmp(platform, "dream2lte") == 0 ? 2 : 0;
 	}
 	if (reboot || level == 0) {
 		return;
@@ -126,8 +149,18 @@ hakios_exynos_halt_off(boolean_t reboot)
 	say("\n--- halt_off=%u: the panel blanked, %sthen the phone powered off (PS_HOLD) ---\n", level,
 	    level >= 2 ? "the APM stopped, " : "");
 	hakios_var_save_on_return();
-	say("halt_off: 1: the panel %s\n", hakios_s6e3ha8_blank(say) ? "is dark (display off, sleep-in)" :
-	    "NOT blanked: it may go on showing its last frame");
+	{
+		char platform[24] = "";
+
+		(void)PE_parse_boot_arg_str("loader_platform", platform, sizeof(platform));
+		if (strcmp(platform, "dream2lte") == 0) {
+			/* the S8+: the panel driver's DSIM address is the S9's here; PS_HOLD takes the panel's supplies anyway */
+			say("halt_off: 1: the panel left to PS_HOLD (the S8+)\n");
+		} else {
+			say("halt_off: 1: the panel %s\n", hakios_s6e3ha8_blank(say) ? "is dark (display off, sleep-in)" :
+			    "NOT blanked: it may go on showing its last frame");
+		}
+	}
 	if (level >= 2) {
 		int error = hakios_acpm_init(say) ? hakios_acpm_stop() : ENXIO;
 

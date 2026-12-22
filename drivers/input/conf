@@ -25,6 +25,13 @@ driver S6SY761
 	help    the Galaxy S9's touch screen: a Samsung S6SY761 on the Exynos 9810's HSI2C of USI03, the bus driven by this
 	help    file (s6sy761=1; s6sy761_steps=N, s6sy761_ipclk=MHz)
 
+driver STM_FTS
+	file    bsd/dev/hakios.stm_fts.c
+	requires EXYNOS_HSI2C EXYNOS_ACPM
+	default n
+	help    the Galaxy S8+'s touch screen: an STM FTS8CD56 at 0x49 on the Exynos 8895's hsi2c_23, its supplies (the
+	help    S2MPS17's LDO34 and LDO35) switched on if they are off (stm_fts=1; stm_fts_steps=N, stm_fts_power=0)
+
 driver SSP
 	file    bsd/dev/hakios.ssp.c
 	requires EXYNOS_SPI EXYNOS_ACPM

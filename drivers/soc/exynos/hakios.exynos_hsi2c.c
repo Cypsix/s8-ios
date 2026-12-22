@@ -25,8 +25,8 @@
 
 /* A controller can be described by two drivers (the Note8's S2MPB02 is both the camera's PMIC and the
  * flashlight). They use separate bus structs and virtual mappings of the same registers, so the transfers
- * and the controller's setup must be serialised on one lock. lck_mtx is recursive, so a driver that holds
- * it and calls reset() (which also locks) is fine. */
+ * and the controller's setup must be serialised on one lock. lck_mtx is NOT recursive: a driver must not call these while holding it
+ * (a transfer resets through reset_locked()). */
 static LCK_GRP_DECLARE(hsi2c_share_grp, "hakios-hsi2c");
 static LCK_MTX_DECLARE(hsi2c_share_lock, &hsi2c_share_grp);
 
@@ -225,13 +225,13 @@ bus_timing(struct hakios_hsi2c *bus)
 	wr(bus->regs, TIMING_FS1, (rd(bus->regs, TIMING_FS1) & ~(0xffu << 16)) | start_hd << 16);
 }
 
-void
-hakios_hsi2c_reset(struct hakios_hsi2c *bus)
+/* lck_mtx is not recursive: a transfer that already holds the lock resets through this */
+static void
+reset_locked(struct hakios_hsi2c *bus)
 {
 	vm_offset_t r = bus->regs;
 	uint32_t ctl_master = bus->usi_mode ? (CTL_CS_ENB | CTL_MASTER) : CTL_MASTER;
 
-	bus_lock(bus);
 	if (!bus->usi_mode && bus->usi) {
 		wr(r, USI_CON, 0);
 	}
@@ -244,6 +244,13 @@ hakios_hsi2c_reset(struct hakios_hsi2c *bus)
 	wr(r, TRAILING, bus->usi_mode ? 0xf : 0xffffff);
 	wr(r, TIMEOUT, rd(r, TIMEOUT) & ~(1u << 31));
 	wr(r, CONF, rd(r, CONF) | CONF_AUTO);
+}
+
+void
+hakios_hsi2c_reset(struct hakios_hsi2c *bus)
+{
+	bus_lock(bus);
+	reset_locked(bus);
 	bus_unlock(bus);
 }
 
@@ -259,7 +266,7 @@ hakios_hsi2c_message(struct hakios_hsi2c *bus, uint8_t addr, bool reading, uint8
 	bus_lock(bus);
 	bus->transfers++;
 	if (bus->usi_mode && (rd(r, TRANS_STATUS) & 0xfu) == 0xcu) {
-		hakios_hsi2c_reset(bus);
+		reset_locked(bus);
 	}
 	wr(r, INT_STAT, rd(r, INT_STAT));
 	wr(r, FIFO_CTL, 0x3 | trigger << 4 | trigger << 16);
@@ -328,7 +335,7 @@ hakios_hsi2c_message(struct hakios_hsi2c *bus, uint8_t addr, bool reading, uint8
 			    rd(r, TIMING_FS3), rd(r, ADDR), bus->usi_mode ? 0 : rd(r, USI_CON), bus->usi_mode ? 0 : rd(r, 0xC8),
 			    bus->pins ? *(volatile uint32_t *)bus->pins : 0, bus->pins ? *(volatile uint32_t *)(bus->pins + 4) : 0);
 		}
-		hakios_hsi2c_reset(bus);
+		reset_locked(bus);
 		bus_unlock(bus);
 		return bus->last_error;
 	}

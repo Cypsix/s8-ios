@@ -441,7 +441,7 @@ exynos_tmu_init(void)
 
 		if (arm_io_8895 ||
 		    (PE_parse_boot_arg_str("loader_platform", plat, sizeof(plat)) &&
-		    (strcmp(plat, "greatlte") == 0 || strcmp(plat, "dreamlte") == 0)) ||
+		    (strcmp(plat, "greatlte") == 0 || strcmp(plat, "dreamlte") == 0 || strcmp(plat, "dream2lte") == 0)) ||
 		    (PE_parse_boot_argn("tmu_8895", &tmu_soc, sizeof(tmu_soc)) && tmu_soc != 0)) {
 			is_8895 = true;
 			block_pa[0] = 0x10080000u;

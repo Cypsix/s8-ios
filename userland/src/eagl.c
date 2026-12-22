@@ -304,6 +304,13 @@ struct eagl {
 	bool vblur_bound;               /* a draw of ours has textures of its own on units 2 to 5 */
 	unsigned unit;                  /* the texture unit being spoken of */
 	GLuint bound[8];                /* the 2D texture bound to each of the first units */
+	GLenum last_target[8];          /* (unit_check) the last glBindTexture on each unit, whatever its target */
+	GLuint last_name[8];
+	GLuint unit1_history[8];        /* (unit_check) the last eight textures bound on unit 1, the newest last */
+	unsigned unit1_n;
+	unsigned into_zero;             /* uploads made while texture 0 was bound on the unit (to the default texture) */
+	GLsizei into_zero_w, into_zero_h;
+	GLenum into_zero_format;
 	const GLfloat *matrix;          /* where CoreAnimation keeps the matrix it gives its programs */
 	struct {
 		const void *pointer;
@@ -353,6 +360,7 @@ static struct group_texture *group_of(struct eagl *e, GLuint texture);
 static __thread struct eagl *current;
 static struct eagl *contexts[8];
 static uint32_t slot_calls[SLOTS];
+static uint32_t all_errors, last_error, last_error_slot;      /* (glerrors=) every context's, for census_keep() */
 /*
  * Boot-arg glerrors=1: ask the library for an error after every call, for the first 600 frames;
  * glerrors=2: for as long as the window server runs. Each is a round trip to the host: on by default,
@@ -410,6 +418,10 @@ static int fetch_offered = 1;
 
 static const char *eagl_slot_name(unsigned offset);
 static void census_report(void);
+static void census_keep(void);
+struct eagl;
+static void unit_check(struct eagl *e);
+static void unit_report(void);
 static void clear_now(struct eagl *e);
 
 static void
@@ -434,6 +446,9 @@ eagl_leave(struct eagl *e, unsigned offset)
 	GLenum error;
 
 	if (check_errors && offset != 0x338 && (error = glGetError()) != 0) {
+		all_errors++;
+		last_error = error;
+		last_error_slot = offset;
 		if (e->errors++ < 60) {
 			say("hakios-gl: %s: error %#x\n", eagl_slot_name(offset), error);
 		}
@@ -929,10 +944,12 @@ surface_shared(struct eagl *e, struct image *image)
 	bool fmt_ok = (image->format == GL_BGRA && image->type == GL_UNSIGNED_BYTE &&
 	    (pf == 0x42475241u /* BGRA */ || (pf == 0 && IOSurfaceGetBytesPerElement(surface) == 4))) ||
 	    (image->format == GL_RGBA && image->type == GL_UNSIGNED_BYTE && pf == 0x52474241u /* RGBA */) ||
-	    (image->format == GL_RGBA && image->type == 0x140bu /* GL_HALF_FLOAT_OES */ && pf == 0x52476841u /* RGhA */) ||
-	    (image->format == 0x1906u /* GL_ALPHA */ && image->type == GL_UNSIGNED_BYTE && pf == 0x41303038u /* A008 */) ||
-	    (image->format == 0x1909u /* GL_LUMINANCE */ && image->type == GL_UNSIGNED_BYTE && pf == 0x4c303038u /* L008 */) ||
-	    (image->format == 0x190au /* GL_LUMINANCE_ALPHA */ && image->type == GL_UNSIGNED_BYTE && pf == 0x4c413038u /* LA08 */);
+	    (image->format == GL_RGBA && image->type == 0x140bu /* GL_HALF_FLOAT_OES */ && pf == 0x52476841u /* RGhA */);
+	/*
+	 * (Not the one-channel surfaces, A008, L008 and LA08: on the Galaxy S8+'s Mali-G71 an A008 shared as a texture was
+	 * sampled as red, not as alpha -- the lock screen's text and the dock's material drawn red, 14 December 2026. Those
+	 * are copied, and glTexImage2D gives them the right channels.)
+	 */
 
 	if (!share_surfaces || image->invert || image->alpha_first || !fmt_ok ||
 	    image->plane != 0 || (size_t)image->width != IOSurfaceGetWidth(surface) ||
@@ -1677,6 +1694,7 @@ frame_end(struct eagl *e, bool finished)
 		summary(e);
 	}
 	census_report();
+	unit_report();
 	image_report(e);
 	/*
 	 * Each check is a round trip to the host (about 1,000 a second while a video plays), so they
@@ -1755,6 +1773,26 @@ my_glBindTexture(void *context, GLenum target, GLuint texture)
 	glBindTexture(target, texture);
 	if (target == GL_TEXTURE_2D && e->unit < 8) {
 		e->bound[e->unit] = texture;
+	}
+	if (e->unit < 8) {
+		e->last_target[e->unit] = target;
+		e->last_name[e->unit] = texture;
+	}
+	if (e->unit == 1) {
+		e->unit1_history[e->unit1_n++ % 8] = texture;
+	}
+	if (target != GL_TEXTURE_2D) {
+		static GLenum told[8];
+		static unsigned n;
+		unsigned i;
+
+		for (i = 0; i < n && told[i] != target; i++) {
+		}
+		if (i == n && n < 8) {
+			told[n++] = target;
+			say("hakios-gl: UNIT CHECK: a texture bound to target %#x (not 2D) on unit %u: texture %u, error %#x\n", target,
+			    e->unit, texture, glGetError());
+		}
 	}
 	if (texture != 0 && e->image_count != 0 && (image = image_of(e, texture)) != NULL) {
 		image->used = e->frames + 1;
@@ -2950,6 +2988,68 @@ census_report(void)
 		say("hakios-gl: census: in the last ten seconds:%s\n", lately);
 		say("hakios-gl: census: since the start:%s\n", all);
 	}
+	census_keep();
+}
+
+/*
+ * Once a minute, the census in short into the kernel's kept lines (kern.hakios.say with "!": said again every minute
+ * as "kept: ..." on the screen), so that one photo holds it: the functions CoreAnimation was refused ("R"), the draws
+ * of a function with no program that were not drawn ("N"), and those drawn plainly as the picture they were given, a
+ * mask or a filter lost ("P"), each with its count since the start; as many as fit, two lines at most.
+ */
+static void
+census_keep(void)
+{
+	static unsigned reports;
+	char line[2][190];
+	size_t used[2] = { 0, 0 };
+	unsigned l = 0;
+
+	if (++reports % 6 != 1) {
+		return;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		used[i] = (size_t)snprintf(line[i], sizeof(line[i]), "!gl census %u/2 (R refused, N not drawn, P plain):", i + 1);
+	}
+	for (unsigned f = 0; f < 90 && l < 2; f++) {
+		struct census *c = &census[f];
+		char item[48];
+		int n;
+
+		if (c->refused == 0 && c->draws[CENSUS_NOT_DRAWN] == 0 && c->draws[CENSUS_PLAIN] == 0) {
+			continue;
+		}
+		n = snprintf(item, sizeof(item), " %u%s", f, census_name(f));
+		if (c->refused != 0) {
+			n += snprintf(item + n, sizeof(item) - (size_t)n, " R%u", c->refused);
+		}
+		if (c->draws[CENSUS_NOT_DRAWN] != 0) {
+			n += snprintf(item + n, sizeof(item) - (size_t)n, " N%u", c->draws[CENSUS_NOT_DRAWN]);
+		}
+		if (c->draws[CENSUS_PLAIN] != 0) {
+			n += snprintf(item + n, sizeof(item) - (size_t)n, " P%u", c->draws[CENSUS_PLAIN]);
+		}
+		if (used[l] + (size_t)n + 1 >= sizeof(line[l])) {
+			if (++l >= 2) {
+				break;
+			}
+		}
+		used[l] += (size_t)snprintf(line[l] + used[l], sizeof(line[l]) - used[l], "%s;", item);
+	}
+	for (unsigned i = 0; i < 2 && i <= l; i++) {
+		sysctlbyname("kern.hakios.say", NULL, NULL, line[i], strlen(line[i]));
+	}
+	/* the stencil: whether CoreAnimation clips with it (the rounded shapes it cuts its materials to), and the errors */
+	{
+		char st[190];
+
+		snprintf(st, sizeof(st), "!gl stencil: func %u op %u mask %u clear %u sep %u/%u; rb storage %u ms %u attach %u; "
+		    "errors %u, last %#x at %s", slot_calls[0x07f8 / 8], slot_calls[0x0808 / 8], slot_calls[0x0800 / 8],
+		    slot_calls[0x0080 / 8], slot_calls[0x14b0 / 8], slot_calls[0x1258 / 8], slot_calls[0x14f0 / 8],
+		    slot_calls[0x17a8 / 8], slot_calls[0x1540 / 8], all_errors, last_error,
+		    last_error_slot != 0 ? eagl_slot_name(last_error_slot) : "-");
+		sysctlbyname("kern.hakios.say", NULL, NULL, st, strlen(st));
+	}
 }
 
 /* A draw of "vrb" (function 39) made with our program over the chain: true if it can be. */
@@ -3669,6 +3769,7 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 
 	EAGL_ENTER(e, 0x210);
 	drawing(e);
+	unit_check(e);
 	count_spans(e, mode, count);
 	e->draws++;
 	e->triangles += triangles_of(mode, count);
@@ -3700,6 +3801,119 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 	}
 }
 
+/*
+ * The unit check (15 December 2026, the Galaxy S8+'s square corners): a draw whose program reads a texture unit
+ * ("texture0" to "texture3", as CoreAnimation names its samplers) with no 2D texture bound there reads opaque black, so
+ * an edge's mask (s1.a) lets everything through and a rounded shape is drawn square. Each program's units are asked once;
+ * each program and unit met empty is said once, with what the library itself has bound there and the last bind there.
+ */
+static struct { GLuint program; uint8_t uses, told; uint32_t empty; } unit_programs[512];
+/* every program and unit met empty, for the summary said every ten seconds (unit_report) */
+static struct unit_seen { GLuint program; uint8_t unit; GLint real; GLenum target; GLuint name; uint32_t count; } units_seen[48];
+static unsigned units_seen_n;
+
+static void
+unit_seen_add(GLuint program, unsigned unit, GLint real, GLenum target, GLuint name)
+{
+	for (unsigned i = 0; i < units_seen_n; i++) {
+		if (units_seen[i].program == program && units_seen[i].unit == unit) {
+			units_seen[i].count++;
+			return;
+		}
+	}
+	if (units_seen_n < sizeof(units_seen) / sizeof(units_seen[0])) {
+		units_seen[units_seen_n++] = (struct unit_seen){ program, (uint8_t)unit, real, target, name, 1 };
+	}
+}
+
+static void
+unit_report(void)
+{
+	static uint64_t told;
+	uint64_t now = now_us();
+	char line[1000];
+	size_t used;
+
+	if (now - told < 10000000) {
+		return;
+	}
+	told = now;
+	used = (size_t)snprintf(line, sizeof(line), "hakios-gl: UNIT CHECK summary (%u kinds): ", units_seen_n);
+	if (units_seen_n == 0) {
+		snprintf(line + used, sizeof(line) - used, "no draw has read an empty texture unit\n");
+		say("%s", line);
+		return;
+	}
+	for (unsigned i = 0; i < units_seen_n && used < sizeof(line) - 80; i++) {
+		used += (size_t)snprintf(line + used, sizeof(line) - used, "prog %u unit %u x%u (lib %d, last bind %#x/%u); ",
+		    units_seen[i].program, units_seen[i].unit, units_seen[i].count, units_seen[i].real, units_seen[i].target,
+		    units_seen[i].name);
+	}
+	snprintf(line + used, sizeof(line) - used, "\n");
+	say("%s", line);
+}
+
+static void
+unit_check(struct eagl *e)
+{
+	static unsigned said;
+	unsigned slot;
+
+	if (e->program == 0) {
+		return;
+	}
+	slot = e->program % 512;
+	if (unit_programs[slot].program != e->program) {
+		char name[12];
+
+		unit_programs[slot].program = e->program;
+		unit_programs[slot].uses = 0;
+		unit_programs[slot].told = 0;
+		unit_programs[slot].empty = 0;
+		for (unsigned u = 0; u < 4; u++) {
+			snprintf(name, sizeof(name), "texture%u", u);
+			if (glGetUniformLocation(e->program, name) >= 0) {
+				unit_programs[slot].uses |= (uint8_t)(1u << u);
+			}
+		}
+	}
+	for (unsigned u = 0; u < 4; u++) {
+		if ((unit_programs[slot].uses & (1u << u)) == 0 || e->bound[u] != 0) {
+			continue;
+		}
+		unit_programs[slot].empty++;
+		if ((unit_programs[slot].told & (1u << u)) != 0) {
+			unit_seen_add(e->program, u, 0, 0, 0);
+		}
+		if ((unit_programs[slot].told & (1u << u)) == 0 && said < 60) {
+			GLint real = 0;
+
+			unit_programs[slot].told |= (uint8_t)(1u << u);
+			said++;
+			glActiveTexture(0x84c0 + u);
+			glGetIntegerv(GL_TEXTURE_BINDING_2D, &real);
+			glActiveTexture(0x84c0 + e->unit);
+			unit_seen_add(e->program, u, real, e->last_target[u], e->last_name[u]);
+			{
+				char hist[160];
+				size_t h = 0;
+				unsigned from = e->unit1_n > 8 ? e->unit1_n - 8 : 0;
+
+				for (unsigned k = from; k < e->unit1_n && h < sizeof(hist) - 12; k++) {
+					h += (size_t)snprintf(hist + h, sizeof(hist) - h, " %u", e->unit1_history[k % 8]);
+				}
+				hist[h] = 0;
+				say("hakios-gl: UNIT CHECK: unit 1's last binds:%s; uploads into the default texture (0): %u, the last "
+				    "%d x %d format %#x\n", hist, e->into_zero, e->into_zero_w, e->into_zero_h, e->into_zero_format);
+			}
+			trace_program(e);
+			say("hakios-gl: UNIT CHECK: program %u reads texture%u and nothing is bound there (the library has %d; the last "
+			    "bind on that unit: target %#x texture %u); frame %u, %u draws of it so far\n", e->program, u, real,
+			    e->last_target[u], e->last_name[u], e->frames + 1, unit_programs[slot].empty);
+		}
+	}
+}
+
 static void
 my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const void *indices)
 {
@@ -3709,6 +3923,7 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 
 	EAGL_ENTER(e, 0x220);
 	drawing(e);
+	unit_check(e);
 	count_spans(e, mode, count);
 	e->draws++;
 	e->triangles += triangles_of(mode, count);
@@ -3888,6 +4103,12 @@ my_glTexImage2D(void *context, GLenum target, GLint level, GLint internal, GLsiz
 	clear_now(e);
 	if (target == GL_TEXTURE_2D && e->unit < 8) {
 		group_forget(e, e->bound[e->unit]);
+		if (e->bound[e->unit] == 0) {
+			e->into_zero++;
+			e->into_zero_w = width;
+			e->into_zero_h = height;
+			e->into_zero_format = format;
+		}
 	}
 	image_respecified(e, target, level);
 	uint64_t began = slow_calls_us != 0 ? now_us() : 0;
@@ -4216,6 +4437,10 @@ static const char fragment_start[] =
     "#define textureCube texture\n"
     "#define sampler2DRect sampler2D\n"
     "#define texture2DRect(s, c) texture(s, (c) / vec2(textureSize(s, 0)))\n"
+    /* the Mali-G71's derivatives under Panfrost are wrong: the rounded shapes' supercircleImage() came out square
+     * (the Galaxy S8+'s boxy dock and Control Center); a fixed edge width instead, as the Note8 port found
+     * (olivia-hye/scion-greatlte, docs/note8/CHANGES_AND_FINDINGS.md) */
+    "#define fwidth(x) ((x)*0.0 + 0.02)\n"
     "highp vec4 hakios_data[1];\n"
     "#define gl_FragData hakios_data\n"
     "#define gl_FragColor hakios_data[0]\n";
@@ -4249,6 +4474,36 @@ static const char vertex_start[] =
     "#define texture2DLod textureLod\n"
     "#line 1\n";
 
+/* Extensions of the first version that are part of 3.00: their line goes, these definitions come instead */
+static const struct {
+	const char *name, *defines;
+} core_in_300[] = {
+	{ "GL_OES_standard_derivatives", "" },
+	{ "GL_EXT_shader_texture_lod",
+	  "#define texture2DLodEXT textureLod\n#define texture2DProjLodEXT textureProjLod\n"
+	  "#define textureCubeLodEXT textureLod\n#define texture2DGradEXT textureGrad\n"
+	  "#define texture2DProjGradEXT textureProjGrad\n#define textureCubeGradEXT textureGrad\n" },
+	{ "GL_EXT_frag_depth", "#define gl_FragDepthEXT gl_FragDepth\n" },
+	{ "GL_EXT_draw_buffers", "" },
+};
+#define CORE_IN_300_DEFINES 400         /* (room for all of their definitions at once) */
+
+/* The entry of core_in_300 the "#extension" line at `line` names, or -1. */
+static int
+core_in_300_of(const char *line)
+{
+	line += strlen("#extension");
+	line += strspn(line, " \t");
+	for (int i = 0; i < (int)(sizeof(core_in_300) / sizeof(core_in_300[0])); i++) {
+		size_t n = strlen(core_in_300[i].name);
+
+		if (strncmp(line, core_in_300[i].name, n) == 0 && strchr(" \t:", line[n]) != NULL) {
+			return i;
+		}
+	}
+	return -1;
+}
+
 static GLuint
 my_glCreateShader(void *context, GLenum type)
 {
@@ -4274,27 +4529,37 @@ my_glShaderSource(void *context, GLuint shader, GLsizei count, const GLchar *con
 	const GLchar *parts[6] = { "#version 300 es\n", fragment ? fragment_start : vertex_start, "", NULL, "",
 		                   full_precision ? all_highp : "" };
 	size_t size = 1;
+	unsigned core_defined = 0;
 	char *text, *line, *head;
 
 	EAGL_ENTER(e, 0x12a0);
 	for (GLsizei i = 0; i < count; i++) {
 		size += lengths != NULL && lengths[i] >= 0 ? (size_t)lengths[i] : strlen(strings[i]);
 	}
-	if ((text = calloc(1, 2 * size + 64)) == NULL) {
+	if ((text = calloc(1, 2 * size + 64 + CORE_IN_300_DEFINES)) == NULL) {
 		glShaderSource(shader, count, strings, lengths);
 		return;
 	}
 	for (GLsizei i = 0; i < count; i++) {
 		strncat(text, strings[i], lengths != NULL && lengths[i] >= 0 ? (size_t)lengths[i] : strlen(strings[i]));
 	}
-	/* "#extension" lines must stay ahead of everything that is not the preprocessor's: they move to the top */
+	/*
+	 * "#extension" lines must stay ahead of everything that is not the preprocessor's: they move to
+	 * the top (those of core_in_300 become their definitions)
+	 */
 	head = text + size;
 	strcpy(head, parts[0]);
 	for (line = text; (line = strstr(line, "#extension")) != NULL; line += 2) {
 		size_t length = strcspn(line, "\n");
+		int core = core_in_300_of(line);
 
-		strncat(head, line, length);
-		strcat(head, "\n");
+		if (core < 0) {
+			strncat(head, line, length);
+			strcat(head, "\n");
+		} else if (!(core_defined & (1u << core))) {
+			core_defined |= 1u << core;
+			strcat(head, core_in_300[core].defines);
+		}
 		line[0] = line[1] = '/';
 	}
 	parts[0] = head;

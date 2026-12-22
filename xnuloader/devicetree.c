@@ -103,6 +103,13 @@ static int gamut_p3;    /* boot-arg gamut=p3 (a test): the iPhone's own "P3" lef
  * exactly what it was for every other kernel.
  */
 static int adt_layer_s9;
+/*
+ * adt_layer=s9 on a Samsung Exynos board (the Galaxy S8/S8+, Exynos 8895): the kernel is the S9's own machine (STARLTE), so
+ * the tree names what that machine matches (KernelConfigTables.cpp, A5XELTE): the platform expert "samsung,a5xelte", the
+ * cores "arm,cortex-a53", the display "samsung,a5xelte-display". The cores' reg is STARLTE's: MPIDR Aff1:Aff0, with bit 16
+ * for a core whose MPIDR has no MT bit (osfmk/arm64/start.s) -- on the 8895 every core.
+ */
+static int adt_s9_exynos;
 
 static void
 dt_identity(struct dt_writer *w, const struct identity_prop *props, uint32_t count, const unsigned char *data)
@@ -115,8 +122,10 @@ dt_identity(struct dt_writer *w, const struct identity_prop *props, uint32_t cou
 		if (adt_layer_s9 && props == identity_root && str_eq(props[i].name, "compatible")) {
 			/* the identity's names, then the board's: SweetPlatformExpert matches "google,lga" (KernelConfigTables.cpp, FRANKEL) */
 			static char compat[160];
-			static const char board[] = "google,lga-frankel\0google,lga";
-			uint32_t n = props[i].length, b = (uint32_t)sizeof(board);
+			static const char board_lga[] = "google,lga-frankel\0google,lga";
+			static const char board_exynos[] = "samsung,a5xelte\0samsung,herolte\0samsung,starlte\0samsung,exynos8895";
+			const char *board = adt_s9_exynos ? board_exynos : board_lga;
+			uint32_t n = props[i].length, b = adt_s9_exynos ? (uint32_t)sizeof(board_exynos) : (uint32_t)sizeof(board_lga);
 			if (n + b <= sizeof(compat)) {
 				memcpy(compat, data + props[i].offset, n);
 				memcpy(compat + n, board, b);

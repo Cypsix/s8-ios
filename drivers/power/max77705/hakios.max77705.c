@@ -138,6 +138,8 @@ static const struct battery_board {
 	{ "crownlte", 3753, crownlte_temp_adc, crownlte_temp_data, sizeof(crownlte_temp_adc) / sizeof(crownlte_temp_adc[0]) },
 	{ "greatlte", 3300, temp_adc, temp_data, sizeof(temp_adc) / sizeof(temp_adc[0]) },
 	{ "dreamlte", 3000, temp_adc, temp_data, sizeof(temp_adc) / sizeof(temp_adc[0]) },
+	/* the S8+: 3500 mAh (Samsung's battery_data_dream2lte_common.dtsi); its thermistor table not read, the S8's used */
+	{ "dream2lte", 3500, temp_adc, temp_data, sizeof(temp_adc) / sizeof(temp_adc[0]) },
 };
 _Static_assert(sizeof(star2lte_temp_adc) / sizeof(star2lte_temp_adc[0]) == sizeof(temp_data) / sizeof(temp_data[0]),
     "the S9+'s table has the S9's temperatures");
@@ -285,6 +287,9 @@ battery_temperature(int *raw_out)
 
 static int last_adc = -1;              /* the thermistor's last reading, for the log */
 
+/* a charger at the USB or wireless input, as last read (-1 not yet): the power-off asks (hakios.exynos_poweroff.c) */
+int hakios_max77705_external = -1;
+
 /* the gauge and the charger as one state; false if a read failed */
 static bool
 battery_read(struct hakios_battery_state *b)
@@ -318,6 +323,7 @@ battery_read(struct hakios_battery_state *b)
 	}
 	b->present = !(status & (1u << 3));
 	b->external = (ok & (3u << 5)) != 0;           /* the USB input or the wireless one */
+	hakios_max77705_external = b->external ? 1 : 0;
 	switch (dtls & 0xf) {
 	case 0: case 1: case 2:
 		b->status = 1;                          /* charging */
@@ -456,6 +462,9 @@ usbsw_say(const char *when)
 static bool
 usbsw_close(void)
 {
+	if (is_max77865 && usbsw_read() == COM_USB) {
+		return true;            /* already closed: a write would blink the data lines (the host sees an unplug) */
+	}
 	for (int attempt = 0; attempt < 4; attempt++) {
 		int ctrl1;
 
@@ -514,7 +523,14 @@ usbsw_thread(__unused void *arg, __unused wait_result_t result)
 			}
 			usbsw_say("after the test");
 		}
-		if (read8(MUIC, is_max77865 ? 0x0D : MUIC_BC_STATUS, &bc) == 0) {
+		/*
+		 * The S8/S8+'s MAX77865: where its MUIC keeps VBUS is not known (0x0D bit 7 read 0 with a PC on the cable, Galaxy S8+,
+		 * 14 December 2026), and every such reading took the USB link down: no VBUS is reported from it, the gadget driver
+		 * watches the link itself, and the switch is closed once at the start and when the gadget asks.
+		 */
+		if (is_max77865) {
+			hakios_usb_gadget_vbus(true);   /* a cable taken as there: the gadget's own watch restarts a link no host took */
+		} else if (read8(MUIC, MUIC_BC_STATUS, &bc) == 0) {
 			bool now = (bc & BC_VBUS) != 0;
 
 			if (now) {
@@ -681,6 +697,10 @@ motor_bits(uint8_t reg, uint8_t mask, uint8_t value)
 static uint32_t
 pwm_max_duty_ns(void)
 {
+	/* the S8/S8+'s device tree (/haptic, haptic,duty[0] 0x8f0d of period 0xbebc): 36621 ns; the Note8's 41503 */
+	if (is_greatlte && strcmp(board->platform, "greatlte") != 0) {
+		return 36621u;
+	}
 	return is_greatlte ? 41503u : PWM_MAX_DUTY_NS;
 }
 
@@ -1144,7 +1164,8 @@ hakios_max77705_init(void)
 				size_t plen = strlen(battery_boards[i].platform);
 				if (size >= plen && strncmp(prop, battery_boards[i].platform, plen) == 0) {
 					board = &battery_boards[i];
-					if (strcmp(board->platform, "greatlte") == 0 || strcmp(board->platform, "dreamlte") == 0) {
+					if (strcmp(board->platform, "greatlte") == 0 || strcmp(board->platform, "dreamlte") == 0 ||
+					    strcmp(board->platform, "dream2lte") == 0) {
 						is_greatlte = true;
 						bus.name = "max77865";
 						bus.regs_pa = 0x10970000;

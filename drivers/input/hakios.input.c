@@ -326,6 +326,10 @@ hakios_input_init(void)
 	hakios_buttons_init();
 	hakios_exynos_keys_init();
 	hakios_s6sy761_init();
+	{
+		extern void hakios_stm_fts_init(void);  /* the Galaxy S8+'s touch screen (stm_fts=1) */
+		hakios_stm_fts_init();
+	}
 	hakios_s6e3ha8_init();
 	hakios_exynos_abox_init();
 	{
@@ -353,6 +357,11 @@ hakios_input_init(void)
 		hakios_exynos_sd_init();
 	}
 	hakios_net_init();
+	{
+		/* boot-arg netlog=1: the console's text over the network (drivers/core/hakios.netlog.c) */
+		extern void hakios_netlog_init(void);
+		hakios_netlog_init();
+	}
 	hakios_adreno_init();
 	hakios_mali_init();
 	hakios_exynos_pcie_init();

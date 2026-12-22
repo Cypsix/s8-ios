@@ -164,6 +164,49 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
 
 static int say(const char *format, ...) __printflike(1, 2);
 
+/*
+ * The last lines this driver said, shown again as a block ("BT> ...") every 3 s for 10 minutes once its steps are over
+ * (bt_show=0: not), so that one photo of the screen holds them: the boot's text scrolls past too fast to catch otherwise.
+ */
+#define BT_RING 8
+#define BT_RING_W 150
+static char bt_ring[BT_RING][BT_RING_W];
+static uint32_t bt_ring_n;
+
+static void
+bt_ring_add(const char *line)
+{
+	char *to = bt_ring[bt_ring_n % BT_RING];
+	size_t i;
+
+	strlcpy(to, line, BT_RING_W);
+	for (i = 0; to[i] != 0; i++) {
+		if (to[i] == '\n') {
+			to[i] = 0;
+			break;
+		}
+	}
+	bt_ring_n++;
+}
+
+static void
+bt_ring_show(void)
+{
+	uint32_t show = 0, i;          /* bt_show=1 to show it (default off: it filled the screen) */
+
+	PE_parse_boot_argn("bt_show", &show, sizeof(show));
+	if (show == 0 || bt_ring_n == 0) {
+		return;
+	}
+	for (int round = 0; round < 200; round++) {
+		printf("BT> ===== Bluetooth: the driver's last lines (%d of 200) =====\n", round + 1);
+		for (i = bt_ring_n > BT_RING ? bt_ring_n - BT_RING : 0; i < bt_ring_n; i++) {
+			printf("BT> %s\n", bt_ring[i % BT_RING]);
+		}
+		delay_for_interval(3000, NSEC_PER_MSEC);
+	}
+}
+
 static int
 say(const char *format, ...)
 {
@@ -173,6 +216,7 @@ say(const char *format, ...)
 	va_start(list, format);
 	vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
+	bt_ring_add(line);
 	loader_log_line(line);
 	return printf("%s", line);
 }
@@ -269,6 +313,22 @@ static vm_offset_t uart, cmu, alive, peric0, peric1, fsys1_gpio;
 static bool is_8895;
 static uint32_t uart_mhz = 200;
 extern void hakios_keep(const char *format, ...) __printflike(1, 2);
+static void bt_keep(const char *format, ...) __printflike(1, 2);
+
+/* hakios_keep(), and the line into the block shown at the end */
+static void
+bt_keep(const char *format, ...)
+{
+	char line[200];
+	va_list ap;
+
+	va_start(ap, format);
+	vsnprintf(line, sizeof(line), format, ap);
+	va_end(ap);
+	bt_ring_add(line);
+	hakios_keep("%s", line);
+}
+#define hakios_keep bt_keep
 static bool powered;                    /* BT_EN driven high by this run */
 static bool i2c_up;
 static struct h4_rx rx;
@@ -2121,6 +2181,7 @@ done:
 	}
 out:
 	say("bt: done (%u receive errors, %u bytes not a packet)\n", rx_errors, rx.dropped_bytes);
+	bt_ring_show();
 	thread_terminate(current_thread());
 }
 
@@ -2147,6 +2208,7 @@ hakios_bcm4361_bt_init(void)
 		     (SecureDTGetProperty(node, "device_type", &prop, &size) == kSuccess &&
 		      size >= 8 &&
 		      (strncmp((const char *)prop, "dreamlte", 8) == 0 ||
+		       strncmp((const char *)prop, "dream2lte", 9) == 0 ||
 		       strncmp((const char *)prop, "greatlte", 8) == 0)))) {
 			is_8895 = true;
 		}

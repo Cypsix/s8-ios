@@ -73,6 +73,7 @@
 #include <pexpert/device_tree.h>
 #include <sys/systm.h>
 #include <sys/hakios.exynos9810_mem.h>
+#include "hakios.drivers.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void loader_log_line(const char *line);
@@ -247,6 +248,16 @@ hakios_scanout_probe(uint64_t fb_phys, uint32_t width, uint32_t height, uint32_t
 		    prop_size >= sizeof("samsung,exynos8895-io") &&
 		    strncmp((const char *)prop, "samsung,exynos8895-io", sizeof("samsung,exynos8895-io") - 1) == 0) {
 			is_8895 = true;
+		}
+		/*
+		 * The S8+'s and the Note8's kernels boot with the iPhone X's device tree, whose /arm-io names no Exynos: the
+		 * build's device says it (19 December 2026: without this the S8+ read the S9's DECON address, 0x16030000, saw a
+		 * DECON that was off, and left the scaling to the processor, 4-6 ms a frame)
+		 */
+		if (strcmp(HAKIOS_DEVICE, "dream2lte") == 0 || strcmp(HAKIOS_DEVICE, "greatlte") == 0) {
+			is_8895 = true;
+		}
+		if (is_8895) {
 			decon_pa = 0x12860000UL;
 			dpp_pa = 0x12850000UL;
 			dma_pa = 0x128B0000UL;
@@ -719,7 +730,9 @@ attach_vgf0(uint64_t phys, uint32_t width, uint32_t height, uint32_t rowbytes)
 	wr(i, IDMA_BUS_CON, rd(bi, IDMA_BUS_CON));
 	wr(i, IDMA_GATING, is_8895 ? 0xffu : rd(bi, IDMA_GATING));
 	if (!is_8895) {
-		wr(i, IDMA_REQ_DEST, rd(bi, IDMA_REQ_DEST));
+		if (!is_8895) {
+			wr(i, IDMA_REQ_DEST, rd(bi, IDMA_REQ_DEST));       /* (the 9810's; the 8895's IDMA has none) */
+		}
 	}
 	/* the DPP: ARGB as the boot channel's, the sizes, the scaler */
 	if (is_8895) {

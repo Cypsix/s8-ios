@@ -481,11 +481,15 @@ depcmd(int p, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2, uint32_t *out
 	wr(base + DEPCMDPAR1, p1);
 	wr(base + DEPCMDPAR0, p0);
 	wr(base + DEPCMD, cmd | DEPCMD_CMDACT);
-	for (int us = 0; us < 5000; us++) {
+	for (int us = 0; us < 50000; us++) {
 		v = rd(base + DEPCMD);
 		if (!(v & DEPCMD_CMDACT)) {
 			if (out != NULL) {
 				*out = v;
+			}
+			if (us >= 5000) {
+				/* the Galaxy S8+ (Exynos 8895, DWC3 3.00a): some answered after the 5 ms this waited before */
+				say("usb: endpoint %d command %x: answered after %d us\n", p, cmd & 0xf, us);
 			}
 			if (DEPCMD_STATUS(v) != 0) {
 				say("usb: endpoint %d command %x: status %u\n", p, cmd & 0xf, DEPCMD_STATUS(v));
@@ -495,7 +499,7 @@ depcmd(int p, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2, uint32_t *out
 		}
 		delay(1);
 	}
-	say("usb: endpoint %d command %x: no answer in 5 ms (DEPCMD %08x)\n", p, cmd & 0xf, v);
+	say("usb: endpoint %d command %x: no answer in 50 ms (DEPCMD %08x)\n", p, cmd & 0xf, v);
 	return ETIMEDOUT;
 }
 
@@ -2283,6 +2287,8 @@ usb_gadget_init(void)
 	}
 	if (strcmp(soc, "exynos9810") == 0) {
 		glue = hakios_usb_glue_exynos9810();
+	} else if (strcmp(soc, "exynos8895") == 0) {
+		glue = hakios_usb_glue_exynos8895();
 	}
 	if (glue == NULL) {
 		say("usb: usb_gadget=%u, but no glue for \"%s\" in this kernel; off\n", steps, soc);
@@ -2300,3 +2306,16 @@ usb_gadget_init(void)
 	thread_call_enter(call);
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, usb_gadget_init);
+
+/*
+ * A line of another driver's for the USB link's diagnostics (drivers/power/max77705: what the charger saw of the cable).
+ * Only into the log here, which the link carries anyway; hakios.stubs.c has the empty one for kernels without the link.
+ */
+void hakios_usb_diag_append(const char *s);
+void
+hakios_usb_diag_append(const char *s)
+{
+	if (s != NULL) {
+		printf("usb-diag: %s\n", s);
+	}
+}

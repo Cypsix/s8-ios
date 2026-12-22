@@ -308,6 +308,7 @@ clean_dcache(uint64_t start, uint64_t end)
 #include "platforms/star2lte.c"
 #include "platforms/crownlte.c"
 #include "platforms/dreamlte.c"
+#include "platforms/dream2lte.c"
 #include "platforms/frankel.c"
 #include "platforms/qemu_lga.c"
 
@@ -328,9 +329,32 @@ static const struct platform *const sibling_platforms[] = {
 	&platform_star2lte,
 	&platform_crownlte,
 	&platform_dreamlte,
+	&platform_dream2lte,
 };
 
 /* Core N's MPIDR (its affinity fields), and the number of the core with that MPIDR (-1: none of the platform's) */
+
+static int starts_with(const char *s, const char *prefix);
+/* The decimal value of "key" (with its '=') as a whole word of the command line, or 0. */
+static uint32_t
+cmdline_uint(const char *line, const char *key)
+{
+	size_t n = 0;
+	while (key[n]) {
+		n++;
+	}
+	for (const char *c = line; c != NULL && *c; c++) {
+		if ((c == line || c[-1] == ' ') && starts_with(c, key)) {
+			uint32_t v = 0;
+			for (c += n; *c >= '0' && *c <= '9'; c++) {
+				v = v * 10 + (uint32_t)(*c - '0');
+			}
+			return v;
+		}
+	}
+	return 0;
+}
+
 static uint64_t
 core_mpidr(const struct platform *plat, int core)
 {
@@ -613,9 +637,14 @@ __asm__ (
         "  ret\n"
         );
 
+/* the end of the memory this stack is in, when known (run_kernel): the clean below stops there; 0: no limit */
+static uint64_t stack_region_end;
+
 __attribute__((noreturn)) static void
 jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
 {
+	uint64_t limit = stack_region_end != 0 ? stack_region_end : ~0ull;
+
 	__asm__ volatile (
                 "msr daifset, #0xf\n"
                 /* Last thing before the MMU goes off: write this stack back to RAM
@@ -624,6 +653,8 @@ jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
                 "sub x2, x2, #0x400\n"
                 "bic x2, x2, #63\n"
                 "add x3, x2, #0x4000\n"
+                "cmp x3, %2\n"         /* not past the stack's memory (the S8s: nothing mapped above it) */
+                "csel x3, %2, x3, hi\n"
                 "1: dc cvac, x2\n"
                 "add x2, x2, #64\n"
                 "cmp x2, x3\n"
@@ -640,7 +671,7 @@ jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
                 "isb\n"
                 "mov x0, %1\n"
                 "br %0\n"
-                : : "r" (entry), "r" (boot_args_pa) : "x0", "x2", "x3");
+                : : "r" (entry), "r" (boot_args_pa), "r" (limit) : "x0", "x2", "x3", "cc");
 	__builtin_unreachable();
 }
 
@@ -658,9 +689,22 @@ jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
 
 extern char __ImageBase;
 
+static void big_report(const uint64_t *values, unsigned n);
+
 static void EFIAPI
 exception_handler(int64_t type, uint64_t *ctx)
 {
+	{
+		/* PROBE (Galaxy S8+ bring-up): the fault in digits a photo can read, and two minutes to take it */
+		uint64_t v[5] = { ctx[EXC_CTX_ELR] - (uint64_t)(uintptr_t)&__ImageBase,
+		    ctx[EXC_CTX_LR] - (uint64_t)(uintptr_t)&__ImageBase, ctx[EXC_CTX_ESR], ctx[EXC_CTX_FAR], (uint64_t)type };
+		uint64_t t0 = READ_SYSREG(CNTVCT_EL0), hz = timer_hz();
+
+		big_report(v, 5);
+		while (READ_SYSREG(CNTVCT_EL0) - t0 < 120 * hz) {
+			wdt_pet();
+		}
+	}
 	print("\nUEFI EXCEPTION type=%d elr=%x esr=%x far=%x lr=%x sp=%x spsr=%x\n", (uint64_t)type, ctx[EXC_CTX_ELR],
 	    ctx[EXC_CTX_ESR], ctx[EXC_CTX_FAR], ctx[EXC_CTX_LR], ctx[EXC_CTX_SP], ctx[EXC_CTX_SPSR]);
 	print("loader image base %x (elr offset %x)\n", (uint64_t)(uintptr_t)&__ImageBase,
@@ -899,6 +943,8 @@ static void extra_ram_claim(void);
 static int extra_ram_keep_mfc;
 static int mfc_wanted(const char *cmdline);
 
+static void psci_low_entry_make(void);
+
 static int
 choose_window(const struct payload_info *pi)
 {
@@ -956,6 +1002,25 @@ choose_window(const struct payload_info *pi)
 	if (best_size > MAX_MEM_SIZE) {
 		best_size = MAX_MEM_SIZE;
 	}
+	/*
+	 * adt_layer=s9 on an Exynos board: the S9's machine layer, whose largest tested window is 1 GiB (its notes: 2 GiB in the
+	 * second bank panicked in write_pte_fast on the S7). Its /pram must stay outside: the panic log area is the payload's.
+	 */
+	if (PLAT->exynos_wdt != 0 && pi->cmdline != NULL) {
+		for (const char *c = pi->cmdline; *c; c++) {
+			if (starts_with(c, "adt_layer=s9") && (c == pi->cmdline || c[-1] == ' ') && (c[12] == 0 || c[12] == ' ')) {
+				/* win_mb=N: another cap, up to 2048 (the S9 runs iOS 27 in a 2 GB window at 0x880000000) */
+				uint64_t cap = 0x40000000ULL, mb = cmdline_uint(pi->cmdline, "win_mb=");
+				if (mb >= 256 && mb <= 2048) {
+					cap = mb << 20;
+				}
+				if (best_size > cap) {
+					best_size = cap;
+				}
+				break;
+			}
+		}
+	}
 	for (int k = 0; k < 2; k++) {
 		uint64_t ko = PLAT->keep_out[k].base, ke = ko + PLAT->keep_out[k].size;
 
@@ -974,6 +1039,7 @@ choose_window(const struct payload_info *pi)
 	}
 	win_base = best_base;
 	win_size = best_size;
+	psci_low_entry_make();          /* (before the extra RAM is taken: the page is not to be XNU's RAM) */
 	if (extra_ram_wanted(pi->cmdline)) {
 		extra_ram_keep_mfc = PLAT->extra_ram == exynos9810_extra_ram && mfc_wanted(pi->cmdline);
 		extra_ram_claim();
@@ -1024,6 +1090,38 @@ mfc_wanted(const char *cmdline)
 		}
 	}
 	return 0;
+}
+
+/*
+ * The Galaxy S8 and S8+: Samsung's firmware starts a core at only the low 32 bits of CPU_ON's entry (the S8 port's
+ * finding: its cores came up only from an entry below 4 GB), and this kernel's reset vector is in the window at
+ * 0x880000000. So a page below 4 GB, kept from UEFI and from XNU, holds "ldr x16, #8; br x16" and the address to go
+ * to, which the kernel writes there itself (osfmk/arm64/psci_smp.c, /chosen/hakios-psci-low-entry) before CPU_ON.
+ */
+static uint64_t psci_low_entry;
+
+static void
+psci_low_entry_make(void)
+{
+	uint64_t at = 0xFFFFF000ull;
+	volatile uint32_t *code;
+
+	if (psci_low_entry != 0 || (PLAT != &platform_dreamlte && PLAT != &platform_dream2lte)) {
+		return;
+	}
+	if (EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, 0 /* EfiReservedMemoryType */, 1, &at))) {
+		print("psci: no page below 4 GB for CPU_ON's entry: the other cores cannot be started\n");
+		return;
+	}
+	code = (volatile uint32_t *)(uintptr_t)at;
+	code[0] = 0x58000050u;          /* ldr x16, #8 */
+	code[1] = 0xD61F0200u;          /* br x16 */
+	code[2] = 0;                    /* the kernel's reset vector, written there by the kernel */
+	code[3] = 0;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	clean_dcache(at, at + 64);
+	psci_low_entry = at;
+	print("psci: CPU_ON's entry below 4 GB, a page at %x\n", at);
 }
 
 static void
@@ -1335,6 +1433,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
 	gamut_p3 = 0;
 	adt_layer_s9 = 0;
+	adt_s9_exynos = 0;
 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
 	 * loader asked for (the loader stays resident across runs) */
 	block_write_requested = 0;
@@ -1656,6 +1755,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	uint64_t ranges[3] = { 0, plat->io_base, plat->io_size };
 	uint64_t reg2[2];
 	uint8_t seed[256];      /* xnu-12377 asks for 256 bytes (prng_random.c); xnu-8796 kernels get 64, as before */
+	adt_s9_exynos = adt_layer_s9 && plat->exynos_wdt != 0;
 	const uint32_t seed_len = adt_layer_s9 ? 256 : 64;
 
 	for (unsigned i = 0; i < seed_len; i++) {
@@ -1699,6 +1799,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "display-rotation", 0);
 	/* how the kernel is to ask the firmware for more cores (PSCI) */
 	dt_prop_str(&w, "psci-method", plat->psci_hvc ? "hvc" : "smc");
+	if (psci_low_entry != 0) {
+		dt_prop_u64(&w, "hakios-psci-low-entry", psci_low_entry);
+	}
 	/* the time now, by the firmware's clock (the kernel has no real-time clock driver) */
 	uint64_t epoch = firmware_epoch();
 	if (epoch != 0) {
@@ -1885,12 +1988,21 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 
 		dt_begin(&w, name);
 		dt_prop_str(&w, "device_type", "cpu");
-		if (adt_layer_s9) {
+		if (adt_s9_exynos) {
+			/* SweetCPU matches "arm,cortex-a53" on STARLTE (KernelConfigTables.cpp, A5XELTE) */
+			dt_prop(&w, "compatible", "arm,cortex-a53\0ARM,v8", 22);
+		} else if (adt_layer_s9) {
 			/* SweetCPU matches "arm,armv9" on FRANKEL (KernelConfigTables.cpp) */
 			dt_prop(&w, "compatible", "arm,armv9\0arm,armv8", 20);
 		}
 		dt_prop_str(&w, "state", i == 0 ? "running" : "waiting");
-		dt_prop_u32(&w, "reg", (uint32_t)cpu_mpidr[i]);
+		if (adt_s9_exynos) {
+			/* STARLTE's reg: Aff1:Aff0, bit 16 when the MPIDR has no MT bit (osfmk/arm64/start.s) */
+			uint64_t m = cpu_mpidr[i];
+			dt_prop_u32(&w, "reg", (uint32_t)((m & 0xffff) | ((m & (1ULL << 24)) ? 0 : 0x10000)));
+		} else {
+			dt_prop_u32(&w, "reg", (uint32_t)cpu_mpidr[i]);
+		}
 		dt_prop_u32(&w, "cpu-id", (uint32_t)i);
 		dt_prop_u64(&w, "timebase-frequency", cntfrq);
 		dt_prop_u64(&w, "fixed-frequency", cntfrq);
@@ -1966,9 +2078,23 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		/* AppleCLCD (SweetFramebuffer.cpp) matches "sweet,display" and takes the framebuffer of boot_args.Video */
 		dt_begin(&w, "disp0");
 		dt_prop_str(&w, "device_type", "display-subsystem");
-		dt_prop(&w, "compatible", "sweet,display", 14);
-		dt_prop_u32(&w, "canvas-width", (uint32_t)SCREEN.width);
-		dt_prop_u32(&w, "canvas-height", (uint32_t)SCREEN.height);
+		if (adt_s9_exynos) {
+			/* AppleCLCD matches "samsung,a5xelte-display" on STARLTE (KernelConfigTables.cpp, A5XELTE) */
+			dt_prop(&w, "compatible", "samsung,a5xelte-display\0samsung,herolte-display\0samsung,starlte-display", 72);
+		} else {
+			dt_prop(&w, "compatible", "sweet,display", 14);
+		}
+		/* the canvas iOS lays out for: the panel, or with the kernel's scaler (sweetfb_scale=1) its logical size
+		 * sweetfb_lw x sweetfb_lh, which must be the same in both places (SweetFramebuffer.cpp) */
+		uint32_t cw = (uint32_t)SCREEN.width, ch = (uint32_t)SCREEN.height;
+		uint32_t lw = cmdline_uint(pi.cmdline, "sweetfb_lw="), lh = cmdline_uint(pi.cmdline, "sweetfb_lh=");
+		if (adt_s9_exynos && cmdline_uint(pi.cmdline, "sweetfb_scale=") != 0 && lw >= 320 && lw <= cw && lh >= 480 &&
+		    lh <= ch) {
+			cw = lw;
+			ch = lh;
+		}
+		dt_prop_u32(&w, "canvas-width", cw);
+		dt_prop_u32(&w, "canvas-height", ch);
 		dt_end(&w);
 	}
 	dt_end(&w);
@@ -1980,6 +2106,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u32(&w, "width", (uint32_t)SCREEN.width);
 		dt_prop_u32(&w, "height", (uint32_t)SCREEN.height);
 		dt_prop_u32(&w, "stride", (uint32_t)SCREEN.stride);
+		dt_end(&w);
+	}
+	if (adt_s9_exynos) {
+		/* the UFS host for rd=ufsroot0 (bsd/dev/herolte_ufs.c: absolute address, standard HCI at +0, vendor HCI at
+		 * +0x1100): ufs@11120000 on the Exynos 8895 as on the 9810 */
+		uint64_t ufs_reg[2] = { plat->ufs_hc != 0 ? plat->ufs_hc : 0x11120000ULL, 0x1300 };
+		dt_begin(&w, "herolte-ufs");
+		dt_prop(&w, "reg", ufs_reg, sizeof(ufs_reg));
 		dt_end(&w);
 	}
 
@@ -2015,7 +2149,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		 * every allocated region in the memory map, then this stack again.
 		 */
 		map_size = sizeof(map_buf);
-		if (!EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
+		int have_map = !EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver));
+		if (have_map) {
 			for (uint64_t off = 0; off < map_size; off += desc_size) {
 				efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
 				/* loader/boot-services/runtime code and data, ACPI tables; XNU's own window is handled below */
@@ -2028,7 +2163,22 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			}
 		}
 		uint64_t sp_now = (uint64_t)(uintptr_t)__builtin_frame_address(0);
-		clean_dcache(sp_now - 0x2000, sp_now + 0x2000);
+		uint64_t sp_lo = sp_now - 0x2000, sp_hi = sp_now + 0x2000;
+		/*
+		 * Not past the memory the stack is in: on the S8s the firmware's stack ends 6 KB above this frame, at
+		 * 0xC9240000, and nothing is mapped after it (a translation fault in DC CVAC there, the S8+, 14 December 2026).
+		 */
+		for (uint64_t off = 0; have_map && off < map_size; off += desc_size) {
+			efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
+
+			if (sp_now >= d->phys_start && sp_now < d->phys_start + (d->pages << 12)) {
+				sp_lo = sp_lo < d->phys_start ? d->phys_start : sp_lo;
+				sp_hi = sp_hi > d->phys_start + (d->pages << 12) ? d->phys_start + (d->pages << 12) : sp_hi;
+				stack_region_end = d->phys_start + (d->pages << 12);
+				break;
+			}
+		}
+		clean_dcache(sp_lo, sp_hi);
 		flush_dcache(phys_base, top);
 		if (checkpoint == CHECKPOINT_SELFTEST) {
 			/* Do not enter the kernel at all: exercise only the return path. */
@@ -2649,6 +2799,19 @@ efi_main(efi_handle image, efi_system_table *st)
 		print("platform %s: a GICv3 by its description, but this processor has no GICv3 registers\n", PLAT->name);
 	}
 	loader_gic_sysregs = PLAT->gic_cpu == 0;
+	/*
+	 * A sibling the image names (loader_platform=: the S8, the S8+, the S9+, the Note9) before anything below uses the
+	 * framebuffer's guess: the S8s share the S9's framebuffer address, but not its RAM log and dump at 0xFED10000, which
+	 * the S8s' UEFI does not map (a data abort there on the S8+, 14 December 2026).
+	 */
+	{
+		struct payload_info early;
+
+		if (parse_payload(&early, 0) && platform_sibling(PLAT, early.cmdline) != PLAT) {
+			PLAT = platform_sibling(PLAT, early.cmdline);
+			loader_gic_sysregs = PLAT->gic_cpu == 0;
+		}
+	}
 	ram_log_base = PLAT->ram_log, ram_log_size = PLAT->ram_log_size;
 	ram_dump_base = PLAT->ram_dump, ram_dump_size = PLAT->ram_dump_size;
 	clear_ram_dump();
@@ -2692,4 +2855,56 @@ efi_main(efi_handle image, efi_system_table *st)
 	}
 	reboot();
 	return 0;
+}
+
+/*
+ * PROBE (Galaxy S8+ bring-up): values as rows of big hex digits straight into the framebuffer, from y 1500 down, each row
+ * after a coloured square (yellow, green, cyan, magenta, white), for a photo: the loader's own text is too small to read.
+ */
+static void
+big_report(const uint64_t *values, unsigned n)
+{
+	static const uint16_t font[16] = { 0x7b6f, 0x2c97, 0x73e7, 0x73cf, 0x5bc9, 0x79cf, 0x79ef, 0x7249, 0x7bef, 0x7bcf,
+	    0x7bed, 0x6bae, 0x7927, 0x6b6e, 0x79e7, 0x79e4 };
+	static const uint32_t colour[5] = { 0xFFFFFF00, 0xFF00FF00, 0xFF00FFFF, 0xFFFF00FF, 0xFFFFFFFF };
+	const uint32_t scale = 10, x0 = 60, y0 = 1500, row_h = 80;
+
+	if (SCREEN.base == 0 || SCREEN.height < y0 + n * row_h || SCREEN.width < x0 + 100 + 16 * 4 * scale) {
+		return;
+	}
+	for (unsigned r = 0; r < n && r < 5; r++) {
+		uint32_t y = y0 + r * row_h;
+
+		for (uint32_t yy = y - 10; yy < y + row_h - 10; yy++) {
+			volatile uint32_t *line = (volatile uint32_t *)(uintptr_t)(SCREEN.base + (uint64_t)yy * SCREEN.stride);
+
+			for (uint32_t xx = 0; xx < SCREEN.width; xx++) {
+				line[xx] = 0xFF000000;
+			}
+		}
+		for (uint32_t yy = y; yy < y + 5 * scale; yy++) {
+			volatile uint32_t *line = (volatile uint32_t *)(uintptr_t)(SCREEN.base + (uint64_t)yy * SCREEN.stride);
+
+			for (uint32_t xx = x0; xx < x0 + 5 * scale; xx++) {
+				line[xx] = colour[r];
+			}
+		}
+		for (unsigned d = 0; d < 16; d++) {
+			uint16_t g = font[(values[r] >> (60 - 4 * d)) & 0xf];
+			uint32_t gx = x0 + 100 + d * 4 * scale + (d / 4) * scale;   /* (a little gap every four digits) */
+
+			for (uint32_t yy = 0; yy < 5 * scale; yy++) {
+				volatile uint32_t *line =
+				    (volatile uint32_t *)(uintptr_t)(SCREEN.base + (uint64_t)(y + yy) * SCREEN.stride);
+
+				for (uint32_t xx = 0; xx < 3 * scale; xx++) {
+					if (g & (1u << (14 - (yy / scale) * 3 - xx / scale))) {
+						line[gx + xx] = 0xFFFFFFFF;
+					}
+				}
+			}
+		}
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	clean_dcache(SCREEN.base + (uint64_t)(y0 - 10) * SCREEN.stride, SCREEN.base + (uint64_t)(y0 + n * row_h) * SCREEN.stride);
 }

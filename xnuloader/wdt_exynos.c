@@ -194,14 +194,16 @@ exynos_wdt_start(const char *cmdline)
 		print("watchdog: wdt=0: not armed (the boot's watchdogs left as they are, their resets masked)\n");
 		return;
 	}
-	if (!exynos_page_map(wdt) || !exynos_page_map(other)) {
+	if (!exynos_page_map(wdt) || (other != 0 && !exynos_page_map(other))) {
 		print("watchdog: its registers cannot be reached: NOT ARMED\n");
 		return;
 	}
 	print("watchdog: %x WTCON %x WTDAT %x WTCNT %x, the other cluster's (%x) WTCON %x, as found\n", wdt,
 	    (uint64_t)exynos_rd(wdt + EXYNOS_WTCON), (uint64_t)exynos_rd(wdt + EXYNOS_WTDAT),
-	    (uint64_t)exynos_rd(wdt + EXYNOS_WTCNT), other, (uint64_t)exynos_rd(other + EXYNOS_WTCON));
-	exynos_wr(other + EXYNOS_WTCON, 0);
+	    (uint64_t)exynos_rd(wdt + EXYNOS_WTCNT), other, other != 0 ? (uint64_t)exynos_rd(other + EXYNOS_WTCON) : 0);
+	if (other != 0) {       /* (none named, as on the S8s: not address 0, an external abort on the S8+, 14 December 2026) */
+		exynos_wr(other + EXYNOS_WTCON, 0);
+	}
 	exynos_wdt_count = exynos_wdt_counts(EXYNOS_WDT_MS);
 	exynos_wr(wdt + EXYNOS_WTCON, exynos_rd(wdt + EXYNOS_WTCON) & ~EXYNOS_WTCON_RUN);
 	exynos_wr(wdt + EXYNOS_WTDAT, exynos_wdt_count);
@@ -216,5 +218,5 @@ exynos_wdt_start(const char *cmdline)
 	print("watchdog: armed, %d s (WTCON %x, WTDAT %x); DISABLE_WDT %x, MASK_WDT_RESET_REQUEST %x; the other's WTCON %x\n",
 	    (uint64_t)(EXYNOS_WDT_MS / 1000), (uint64_t)exynos_rd(wdt + EXYNOS_WTCON), (uint64_t)exynos_rd(wdt + EXYNOS_WTDAT),
 	    (uint64_t)exynos_rd(pmu + EXYNOS_PMU_WDT_DISABLE), (uint64_t)exynos_rd(pmu + EXYNOS_PMU_WDT_MASK),
-	    (uint64_t)exynos_rd(other + EXYNOS_WTCON));
+	    other != 0 ? (uint64_t)exynos_rd(other + EXYNOS_WTCON) : 0);
 }

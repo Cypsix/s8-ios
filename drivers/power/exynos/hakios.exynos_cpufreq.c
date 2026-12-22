@@ -95,6 +95,9 @@
  *   gov_boost_lit=<kHz>      the A55s' floor while touched (1690000; 0: none)
  *   gov_boost_ms=<ms>        how long the touch boost holds after the last finger event (300; 0: no touch boost)
  *   gov_frame_big=<kHz>      the M3s' floor while frames come (1261000; 0: no frame boost)
+ *   gov_frame_lit=<kHz>      the A55s' (8895: A53s') floor while frames come (8895 1690000, others 0: none). iOS's drawing
+ *                            (backboardd) runs on whichever core the scheduler gives it, the slow cluster's too, where
+ *                            455 MHz made the frames late on the S8+ (15 December 2026)
  *   gov_frame_ms=<ms>        a frame this recent keeps the frame boost on (100; 20 to 1000)
  *   gov_target=<percent>     the busiest core's share wanted at the new rate (60; 30 to 95)
  *   gov_down=<windows>       windows in a row that want less before the rate comes down (5; 1 to 50)
@@ -795,17 +798,23 @@ hakios_exynos_cpufreq_gov_start(void)
 	    prop_size >= sizeof("samsung,exynos8895-io") &&
 	    strncmp((const char *)prop, "samsung,exynos8895-io", sizeof("samsung,exynos8895-io") - 1) == 0) ||
 	    (PE_parse_boot_arg_str("loader_platform", plat, sizeof(plat)) &&
-	    (strcmp(plat, "greatlte") == 0 || strcmp(plat, "dreamlte") == 0));
+	    (strcmp(plat, "greatlte") == 0 || strcmp(plat, "dreamlte") == 0 || strcmp(plat, "dream2lte") == 0));
 	uint32_t on = 0, value = 0, lit_max = 0, lit_min = 0, big_max = 0, big_min = 0;
 	uint32_t touch_big = is_8895 ? 1950000 : 1469000;
-	uint32_t touch_lit = is_8895 ? 1248000 : 1690000;
-	uint32_t frame_big = is_8895 ? 1690000 : 1261000;
+	uint32_t touch_lit = is_8895 ? 1690000 : 1690000;
+	uint32_t frame_big = is_8895 ? 1950000 : 1261000;
+	uint32_t frame_lit = is_8895 ? 1690000 : 0;
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("cpufreq_gov", &on, sizeof(on)) || on == 0) {
 		return false;
 	}
 	gov_is_8895 = is_8895;
+	if (is_8895) {
+		/* the S8+'s smoother drawing (15 December 2026): the boost held 250 ms after the last frame, cores sped up at 45% */
+		frame_ms = 250;
+		target_load = 45;
+	}
 	if (PE_parse_boot_argn("cpufreq_gov_ms", &value, sizeof(value)) && value >= 20 && value <= 200) {
 		window_ms = value;
 	}
@@ -820,6 +829,7 @@ hakios_exynos_cpufreq_gov_start(void)
 	(void)PE_parse_boot_argn("gov_boost_big", &touch_big, sizeof(touch_big));
 	(void)PE_parse_boot_argn("gov_boost_lit", &touch_lit, sizeof(touch_lit));
 	(void)PE_parse_boot_argn("gov_frame_big", &frame_big, sizeof(frame_big));
+	(void)PE_parse_boot_argn("gov_frame_lit", &frame_lit, sizeof(frame_lit));
 	if (PE_parse_boot_argn("gov_boost_ms", &value, sizeof(value)) && value <= 5000) {
 		boost_ms = value;
 	}
@@ -838,7 +848,7 @@ hakios_exynos_cpufreq_gov_start(void)
 	if (touch_big == 0 && touch_lit == 0) {
 		boost_ms = 0;
 	}
-	if (frame_big == 0) {
+	if (frame_big == 0 && frame_lit == 0) {
 		frame_ms = 0;
 	}
 	nanoseconds_to_absolutetime((uint64_t)boost_ms * NSEC_PER_MSEC, &boost_span);
@@ -875,6 +885,7 @@ hakios_exynos_cpufreq_gov_start(void)
 	clusters[0].touch_khz = touch_lit;
 	clusters[1].touch_khz = touch_big;
 	clusters[1].frame_khz = frame_big;
+	clusters[0].frame_khz = frame_lit;
 	for (int i = 0; i < 2; i++) {
 		struct cluster *c = &clusters[i];
 		uint32_t found = 0;
@@ -893,8 +904,9 @@ hakios_exynos_cpufreq_gov_start(void)
 	    "(lit), the lowest level from %d C; a line every %u s\n", window_ms, target_load, down_windows,
 	    clusters[1].control_mc / 1000, clusters[0].control_mc / 1000, hot_cut_mc / 1000, log_seconds);
 	say("cpufreq_gov: boosts: touch big %u lit %u kHz for %u ms after the last finger event; frames big %u kHz while one "
-	    "came in the last %u ms; %u%% busy or more: the touch-boost rate at once; all within the ceilings above\n",
-	    boost_ms ? touch_big : 0, boost_ms ? touch_lit : 0, boost_ms, frame_ms ? frame_big : 0, frame_ms, SATURATED);
+	    "came in the last %u ms (lit %u kHz); %u%% busy or more: the touch-boost rate at once; all within the ceilings above\n",
+	    boost_ms ? touch_big : 0, boost_ms ? touch_lit : 0, boost_ms, frame_ms ? frame_big : 0, frame_ms,
+	    frame_ms ? frame_lit : 0, SATURATED);
 	if (kernel_thread_start(gov_thread, NULL, &thread) != KERN_SUCCESS) {
 		say("cpufreq_gov: no thread: the rates stay as they are\n");
 		return true;

@@ -14,8 +14,10 @@ input    bsd/dev/hakios.input.c
 input    bsd/dev/hakios.buttons.c
 input    bsd/dev/hakios.exynos_keys.c
 input/touch bsd/dev/hakios.s6sy761.c
+input/touch bsd/dev/hakios.stm_fts.c
 input/ssp bsd/dev/hakios.ssp.c
 input/ssp bsd/dev/hakios.bcm_shub.h
+input/ssp bsd/dev/hakios.shub_fw_8895.h
 virtio   bsd/dev/hakios.virtio_input.c
 
 storage/ufs bsd/dev/hakios.ufs.c
@@ -58,6 +60,12 @@ camera/exynos bsd/dev/hakios.ak737x.c
 camera/exynos bsd/dev/hakios.exynos_camera_rear.c
 camera/exynos bsd/dev/hakios.exynos_camera_switch.h
 camera/exynos bsd/dev/hakios.exynos_camera_star2.c
+camera/exynos bsd/dev/hakios.exynos_camera_8895.c
+camera/exynos bsd/dev/hakios.s5k2l2_tables.h
+camera/exynos bsd/dev/hakios.s5k3m3_tables.h
+camera/exynos bsd/dev/hakios.c73c3_fw.h
+camera/exynos bsd/dev/hakios.s5k2l2_setb.h
+camera/exynos bsd/dev/hakios.c73c3_fw_s8p.h
 camera/exynos bsd/dev/hakios.exynos_iris.c
 
 haptic   bsd/dev/hakios.haptic.c
@@ -112,6 +120,7 @@ core     bsd/dev/hakios.platform.c
 core     bsd/dev/hakios.dev_strict.h
 core     bsd/dev/hakios.stubs.c
 core     bsd/dev/hakios.systrace.c
+core     bsd/dev/hakios.netlog.c
 core     bsd/dev/hakios.exec.c
 soc/exynos bsd/dev/hakios.exynos_hsi2c.c
 soc/exynos bsd/dev/hakios.exynos_spi.c
@@ -124,6 +133,7 @@ usb      bsd/dev/hakios.dwc3.c
 usb      bsd/dev/hakios.usb_acm.h
 usb      bsd/dev/hakios.usb_glue.h
 usb      bsd/dev/hakios.exynos_usb.c
+usb      bsd/dev/hakios.exynos8895_usb.c
 core     iokit/Kernel/hakios.stubs.cpp
 core     iokit/Kernel/hakios.physmap.cpp
 core    bsd/dev/hakios.socinfo.c

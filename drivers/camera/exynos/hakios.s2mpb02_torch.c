@@ -24,8 +24,8 @@
  *   torch=1    a look, reading only: the bus as found, the chip's ID, the flash block's registers, the two pins
  *   torch=2    ... and the light on once for torch_secs (default 2), then off
  *   torch=3    ... the light for iOS until the run ends: /dev/hakios-torch takes a level of 0 to 1000 (a 32-bit number,
- *              0 off) and a read gives what is lit; on for torch_max_s at a time at most (default 30, never more than
- *              120), off and staying off while the battery is above 45 C
+ *              0 off) and a read gives what is lit; no time limit unless torch_max_s=N (1-120 s) sets one, as on an
+ *              iPhone; off and staying off while the battery is above 45 C
  *   torch_flash_ms=N after setup, test the rear camera's flash output for N ms (1-500; Star2 defaults to 120). The
  *              flash current is Apollo's device-tree code 12 (1.25 A), its hardware timer code 7, and both pins are
  *              forced low again before the normal iOS torch service starts.
@@ -62,19 +62,54 @@
 #define FLED_CUR1       0x14
 #define FLED_TIME1      0x15
 #define FLED_CTRL2_ANDROID 0x38         /* what Android leaves in FLED_CTRL2 on the S9 (the header) */
+#ifdef EXYNOS_PERIC1_USI10_HSI2C0_PA
 #define TORCH_CODE_MAX  3               /* 60 mA: Android's flashlight on the S9 */
+#else
+#define TORCH_CODE_MAX  8               /* the S8+: iOS's four levels as codes 2, 4, 6, 8 (40-160 mA) */
+#endif
 #define TORCH_CODE_CAP  9               /* Star2's DT torch_table tops out at 9: torch_code_max never above it */
 #define FLASH_CODE      12              /* Apollo star2: brightness 0xc, 1.25 A */
 #define FLASH_TIME_CODE 7               /* Apollo star2: timeout 0x7 */
 #define HOT_C           45
 
+#ifdef EXYNOS_PERIC1_USI10_HSI2C0_PA
+/* the Galaxy S9 */
 #define GPIO_PERIC0_PA  EXYNOS_GPIO_PERIC0_PA
 #define GPIO_PERIC1_PA  EXYNOS_GPIO_PERIC1_PA
 #define GPG2            0x0C0           /* in PERIC0's: torch1 is pin 4 */
 #define GPG3            0x0C0           /* in PERIC1's: flash1 is pin 5 */
 #define TORCH_PIN       4
 #define FLASH_PIN       5
+#else
+/*
+ * The Galaxy S8/S8+ (Exynos 8895; the S8+'s device tree, SM-G955F): the S2MPB02 at 0x59 on hsi2c@10900000 (USI10 of
+ * PERIC1, its mode word 0x10821020, "hsi2c0_hsi2c1"; SCL gpe3-5, SDA gpe3-4, function 2), CMU_PERIC1's USI10 gates
+ * 0x20B4 (PCLK) and 0x20B8 (SCLK), its user mux 0x0260 (cmucal-sfr.c of Samsung's 8895 kernel); the pins torch1-gpio
+ * gpc0-2 and flash1-gpio gpc0-1, both in the GPIO block at 0x10980000 (gpc0 its second bank, +0x20). FLED_CTRL2 0x38 as
+ * on the S9 (the S8+'s defconfig has CONFIG_LEDS_IRIS_IRLED_SUPPORT too).
+ */
+#define GPIO_PERIC0_PA  0x10980000UL
+#define GPIO_PERIC1_PA  0x10980000UL
+#define GPG2            0x020           /* gpc0: torch1 is pin 2 */
+#define GPG3            0x020           /* gpc0: flash1 is pin 1 */
+#define TORCH_PIN       2
+#define FLASH_PIN       1
+#endif
 
+#ifndef EXYNOS_PERIC1_USI10_HSI2C0_PA
+static struct hakios_hsi2c bus = {
+	.name = "s2mpb02",
+	.regs_pa = 0x10900000,                                    /* hsi2c@10900000: USI10 of PERIC1 (the S8/S8+) */
+	.usi_mode_pa = 0x10821020, .usi_mode = 0x3,               /* "hsi2c0_hsi2c1", as the touchscreen's USI09 */
+	.cmu_pa = 0x10800000, .cmu_size = 0x4000,                 /* CMU_PERIC1 */
+	.gates = { 0x20B4, 0x20B8 }, .ngates = 2,
+	.qch = 0, .div = 0, .mux = 0x0260,
+	.pins_pa = 0x10980120, .pins_mask = 0xff0000u, .pins_want = 0x220000u,  /* gpe3-4 SDA, gpe3-5 SCL */
+	.ipclk_mhz = 26, .bus_hz = 400000,
+};
+extern void *hakios_hsi2c_shared_lock(void);    /* the camera (hakios.exynos_camera_8895.c) shares this controller */
+#define TORCH_SHARES_LOCK 1
+#else
 static struct hakios_hsi2c bus = {
 	.name = "s2mpb02",
 	.regs_pa = EXYNOS_PERIC1_USI10_HSI2C0_PA,                  /* hsi2c@10920000: USI10 of PERIC1 */
@@ -86,11 +121,12 @@ static struct hakios_hsi2c bus = {
 	.pins_mask = 0xffu, .pins_want = 0x22u,
 	.ipclk_mhz = 200, .bus_hz = 400000,
 };
+#endif
 
 static vm_offset_t peric0, peric1;
 static uint32_t lit;                    /* the level lit now, 0 to 1000 */
 static uint64_t lit_since;
-static uint32_t max_secs = 30;
+static uint32_t max_secs = 0;          /* 0: no time limit (like an iPhone's); torch_max_s=N sets one */
 static uint32_t torch_code_max = TORCH_CODE_MAX;   /* torch_code_max: the brightest torch code iOS's 1000 maps to (1-9) */
 static bool broken;                     /* a write did not read back, or the bus failed: no more writing */
 static lck_mtx_t *torch_lock;
@@ -343,6 +379,9 @@ torch_thread(void *arg, __unused wait_result_t result)
 	say("s2mpb02: 1: map the bus (USI10 of PERIC1) and the two pins' GPIO blocks\n");
 	peric0 = ml_io_map(GPIO_PERIC0_PA, 0x1000);
 	peric1 = ml_io_map(GPIO_PERIC1_PA, 0x1000);
+#ifdef TORCH_SHARES_LOCK
+	bus.lock = hakios_hsi2c_shared_lock();
+#endif
 	if (peric0 == 0 || peric1 == 0 || !hakios_hsi2c_map(&bus, say)) {
 		goto out;
 	}
@@ -385,7 +424,7 @@ torch_thread(void *arg, __unused wait_result_t result)
 	PE_parse_boot_argn("torch_max_s", &max_secs, sizeof(max_secs));
 	PE_parse_boot_argn("torch_code_max", &torch_code_max, sizeof(torch_code_max));
 	torch_code_max = torch_code_max == 0 ? TORCH_CODE_MAX : torch_code_max > TORCH_CODE_CAP ? TORCH_CODE_CAP : torch_code_max;
-	max_secs = max_secs == 0 ? 30 : max_secs > 120 ? 120 : max_secs;
+	max_secs = max_secs > 120 ? 120 : max_secs;
 	{
 		int major = cdevsw_add(-1, &torch_cdevsw);
 
@@ -394,7 +433,11 @@ torch_thread(void *arg, __unused wait_result_t result)
 			goto out;
 		}
 	}
-	say("s2mpb02: 3: /dev/hakios-torch: the flashlight for iOS, %u s at a time at most\n", max_secs);
+	if (max_secs != 0) {
+		say("s2mpb02: 3: /dev/hakios-torch: the flashlight for iOS, %u s at a time at most\n", max_secs);
+	} else {
+		say("s2mpb02: 3: /dev/hakios-torch: the flashlight for iOS, no time limit (off only when the battery is hot)\n");
+	}
 	for (;;) {
 		delay_for_interval(100, NSEC_PER_MSEC);
 		lck_mtx_lock(torch_lock);
@@ -402,7 +445,7 @@ torch_thread(void *arg, __unused wait_result_t result)
 			uint64_t on_ns;
 
 			absolutetime_to_nanoseconds(mach_absolute_time() - lit_since, &on_ns);
-			if (on_ns / NSEC_PER_SEC >= max_secs) {
+			if (max_secs != 0 && on_ns / NSEC_PER_SEC >= max_secs) {
 				say("s2mpb02: on for %u s: off, until it is asked for anew\n", max_secs);
 				dark();
 			} else if (too_hot()) {

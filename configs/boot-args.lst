@@ -577,6 +577,14 @@ sound_secs	k
 speaker_probe	k
 splash	kl
 splash_lines	k
+stm_fts	k
+stm_fts_cal	k
+stm_fts_ipclk	k
+stm_fts_power	k
+stm_fts_pri	k
+stm_fts_rs	k
+stm_fts_steps	k
+stm_fts_trace	k
 surf_clear	k
 surf_wrap	k
 surftrace	k

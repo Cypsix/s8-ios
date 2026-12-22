@@ -99,6 +99,27 @@
 #include <miscfs/devfs/devfs.h>
 #include <sys/hakios.exynos_soc.h>
 #include "hakios.bcm_shub.h"
+
+/* the Exynos 9810's blocks the S9's path names, for a kernel built for another SoC (the 8895's phones take their own
+ * path, is_8895, and never touch these): the values of socs/exynos9810/include/hakios.exynos9810_soc.h */
+#ifndef EXYNOS_CHUB_USI00_SPI_PA
+#define EXYNOS_CHUB_USI00_SPI_PA        0x13AC0000UL
+#endif
+#ifndef EXYNOS_CHUB_USI00_MODE_PA
+#define EXYNOS_CHUB_USI00_MODE_PA       0x13A13000UL
+#endif
+#ifndef EXYNOS_CMU_CHUB_PA
+#define EXYNOS_CMU_CHUB_PA              0x13A00000UL
+#endif
+#ifndef EXYNOS_CMU_TOP_PA
+#define EXYNOS_CMU_TOP_PA               0x1A240000UL
+#endif
+#ifndef EXYNOS_GPIO_CHUB_PA
+#define EXYNOS_GPIO_CHUB_PA             0x13A80000UL
+#endif
+#ifndef EXYNOS_GPIO_PERIC0_PA
+#define EXYNOS_GPIO_PERIC0_PA           0x10430000UL
+#endif
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
 #include "hakios.dev_strict.h"
@@ -230,6 +251,47 @@ static struct hakios_exynos_spi bus = {
 };
 
 static vm_offset_t pmu, cmu_top, cmu_chub, gpio_chub, alive, peric0;
+/*
+ * The Exynos 8895's phones (the Galaxy S8+, dream2lte; the Note8, greatlte), after the Note8 port (olivia-hye/
+ * scion-greatlte, sensors working there on 22 November 2026) and Samsung's dream2lte device tree: the hub (a BCM4774)
+ * on spi_10@108C0000 (USI08, USI mode 4), SCLK/MOSI/MISO gpe2-5/-7/-4 in function 2 and its chip select gpe2-6 as a
+ * GPIO (cs-gpio), all of PERIC1's GPIO (0x10980000); MCU_REQ gpe6-1 (PERIC1), MCU_RESP gpi1-5 (0x11050000), HOST_REQ
+ * gpa3-4 and AP_SLEEP gpa2-5 of ALIVE's GPIO (0x164B0000), NSTDBY gpf0-3 (PERIC1, "ssp-gps-pwr-en"). No CHUB, no LDO
+ * switched here (vdd_mcu_1p8 is always on); the SSI is half duplex (0x00 write, 0x20 read, a one-byte length); the
+ * patch starts at 0x00800001.
+ */
+static vm_offset_t peric1, gpio_gpi1;
+static bool is_8895;
+#define P8895_PERIC1_PA         0x10980000UL
+#define P8895_GPI1_PA           0x11050000UL
+#define P8895_ALIVE_PA          0x164B0000UL
+#define  P8895_BANK_GPE2        0x100
+#define  P8895_PIN_CS           6
+#define  P8895_BANK_GPE6        0xE0
+#define  P8895_PIN_MCU_REQ      1
+#define  P8895_BANK_GPF0        0x160
+#define  P8895_PIN_NSTDBY       3
+#define  P8895_BANK_GPI1        0x20
+#define  P8895_PIN_MCU_RESP     5
+#define  P8895_BANK_GPA3        0x60
+#define  P8895_PIN_HOST_REQ     4
+#define  P8895_BANK_GPA2        0x40
+#define  P8895_PIN_AP_SLEEP     5
+#define P8895_PATCH_ENTRY       0x00800001u
+/*
+ * The S8+ (dream2lte rev 10, exynos8895-dream2lte_eur_open_10.dts) powers its hub where the Note8 does not: vdd_mcu_1p8
+ * is the S2MPS17's LDO38 (control 0x63: bits 7:6 on, 5:0 the voltage from 700 mV in 25 mV steps, 1.8 V = 44; not
+ * always-on, Samsung's ssp driver switches it on), and the hub's node takes ssp_pwr_en, gpa4-6 an output high. Both
+ * are done before NSTDBY, the LDO as hakios.stm_fts.c does its own: the voltage set only while it is off, read back.
+ */
+#define P8895_LDO38_CTRL        0x63
+#define P8895_LDO38_1V8         44
+#define  P8895_BANK_GPA4        0x80
+#define  P8895_PIN_PWR_EN       6
+#ifdef HAKIOS_DEVICE_IS_DREAM2LTE
+#include "hakios.shub_fw_8895.h"
+#endif
+static uint32_t mag_position = MAG_POSITION;    /* hakios_ssp_init(): by HAKIOS_DEVICE */
 static uint32_t steps, keep = 1, log_frames, div_ratio = 15, chub_on_ok;
 static uint32_t cold_start;                     /* shub_cold: LDO37 off and on at a warm start (hakios_ssp_init(): 1 on
                                                  * the S9+, where it was run; 0 elsewhere unless asked) */
@@ -313,27 +375,59 @@ pin_input(vm_offset_t gpio, uint32_t bank, unsigned pin)
 	wr(gpio, bank, rd(gpio, bank) & ~(0xfu << (4 * pin)));
 }
 
+/* the pin's pull (PUD at the bank's +8, two bits a pin: 0 none, 1 down, 3 up) */
+static void
+pin_pud(vm_offset_t gpio, uint32_t bank, unsigned pin, uint32_t pud)
+{
+	wr(gpio, bank + 8, (rd(gpio, bank + 8) & ~(3u << (2 * pin))) | (pud & 3) << (2 * pin));
+}
+
 static bool
 host_req(void)
 {
+	if (is_8895) {
+		return pin_dat(alive, P8895_BANK_GPA3, P8895_PIN_HOST_REQ) != 0;
+	}
 	return pin_dat(alive, BANK_GPA1, PIN_HOST_REQ) != 0;
 }
 
 static bool
 mcu_resp(void)
 {
+	if (is_8895) {
+		return pin_dat(gpio_gpi1, P8895_BANK_GPI1, P8895_PIN_MCU_RESP) != 0;
+	}
 	return pin_dat(gpio_chub, BANK_GPH0, PIN_MCU_RESP) != 0;
 }
 
 static void
 mcu_req(bool high)
 {
+	if (is_8895) {
+		pin_set(peric1, P8895_BANK_GPE6, P8895_PIN_MCU_REQ, high);
+		return;
+	}
 	pin_set(gpio_chub, BANK_GPH0, PIN_MCU_REQ, high);
 }
 
 static void
 look_pins(const char *when)
 {
+	if (is_8895) {
+		say("shub: %s: gpe2 CON %08x PUD %08x DAT %02x; MCU_RESP gpi1-5 function %x level %u, MCU_REQ gpe6-1 function %x "
+		    "level %u\n", when, rd(peric1, P8895_BANK_GPE2), rd(peric1, P8895_BANK_GPE2 + 8), rd(peric1, P8895_BANK_GPE2 + 4),
+		    pin_con(gpio_gpi1, P8895_BANK_GPI1, P8895_PIN_MCU_RESP), pin_dat(gpio_gpi1, P8895_BANK_GPI1, P8895_PIN_MCU_RESP),
+		    pin_con(peric1, P8895_BANK_GPE6, P8895_PIN_MCU_REQ), pin_dat(peric1, P8895_BANK_GPE6, P8895_PIN_MCU_REQ));
+		say("shub: %s: HOST_REQ gpa3-4 PUD %x; MCU_RESP gpi1-5 PUD %x\n", when,
+		    (rd(alive, P8895_BANK_GPA3 + 8) >> (2 * P8895_PIN_HOST_REQ)) & 3,
+		    (rd(gpio_gpi1, P8895_BANK_GPI1 + 8) >> (2 * P8895_PIN_MCU_RESP)) & 3);
+		say("shub: %s: HOST_REQ gpa3-4 function %x level %u; AP_SLEEP gpa2-5 function %x level %u; NSTDBY gpf0-3 function "
+		    "%x level %u\n", when, pin_con(alive, P8895_BANK_GPA3, P8895_PIN_HOST_REQ),
+		    pin_dat(alive, P8895_BANK_GPA3, P8895_PIN_HOST_REQ), pin_con(alive, P8895_BANK_GPA2, P8895_PIN_AP_SLEEP),
+		    pin_dat(alive, P8895_BANK_GPA2, P8895_PIN_AP_SLEEP), pin_con(peric1, P8895_BANK_GPF0, P8895_PIN_NSTDBY),
+		    pin_dat(peric1, P8895_BANK_GPF0, P8895_PIN_NSTDBY));
+		return;
+	}
 	say("shub: %s: gph0 CON %08x PUD %08x DAT %02x (SPI on -0..-3: CON [15:0] 2222); MCU_RESP gph0-4 function %x level "
 	    "%u, MCU_REQ gph0-5 function %x level %u\n", when, rd(gpio_chub, BANK_GPH0), rd(gpio_chub, BANK_GPH0 + 8),
 	    rd(gpio_chub, BANK_GPH0 + 4), pin_con(gpio_chub, BANK_GPH0, PIN_MCU_RESP), pin_dat(gpio_chub, BANK_GPH0,
@@ -358,6 +452,21 @@ chub_clocked(void)
 static bool
 look(void)
 {
+	if (is_8895) {
+		/* (no CHUB and nothing switched: the SPI's clocks and pins mapped, the hub's pins and supply read) */
+		uint8_t ldo = 0;
+		int e8;
+
+		if (!hakios_exynos_spi_map(&bus, say)) {
+			return false;
+		}
+		look_pins("1");
+		e8 = hakios_acpm_pmic_read(HAKIOS_ACPM_PMIC_PMIC, P8895_LDO38_CTRL, &ldo);
+		say("shub: 1: vdd_mcu_1p8 (S2MPS17 LDO38): CTRL %02x%s; ssp_pwr_en gpa4-6 function %x level %u\n", ldo,
+		    e8 ? " (not read: ACPM)" : (ldo & LDO_ON) == LDO_ON ? " (on)" : " (off)",
+		    pin_con(alive, P8895_BANK_GPA4, P8895_PIN_PWR_EN), pin_dat(alive, P8895_BANK_GPA4, P8895_PIN_PWR_EN));
+		return true;
+	}
 	uint32_t status = rd(pmu, CHUB_STATUS) & 0xf;
 	uint8_t ldo = 0;
 	int e;
@@ -422,7 +531,11 @@ power_off(const char *why)
 	if (!powered) {
 		return;
 	}
-	pin_set(peric0, BANK_GPG0, PIN_NSTDBY, false);
+	if (is_8895) {
+		pin_set(peric1, P8895_BANK_GPF0, P8895_PIN_NSTDBY, false);
+	} else {
+		pin_set(peric0, BANK_GPG0, PIN_NSTDBY, false);
+	}
 	mcu_req(false);
 	powered = false;
 	state = "off";
@@ -437,6 +550,59 @@ power_on(void)
 {
 	uint8_t ldo = 0;
 
+	if (is_8895 && strcmp(HAKIOS_DEVICE, "dream2lte") == 0) {
+		uint8_t v = 0;
+
+		if (hakios_acpm_pmic_read(HAKIOS_ACPM_PMIC_PMIC, P8895_LDO38_CTRL, &v) != 0) {
+			say("shub: 2: LDO38 not read (ACPM): stopping\n");
+			return false;
+		}
+		if ((v & LDO_ON) != LDO_ON) {
+			if ((v & 0x3F) != P8895_LDO38_1V8 &&
+			    (hakios_acpm_pmic_update(HAKIOS_ACPM_PMIC_PMIC, P8895_LDO38_CTRL, P8895_LDO38_1V8, 0x3F) != 0 ||
+			    hakios_acpm_pmic_read(HAKIOS_ACPM_PMIC_PMIC, P8895_LDO38_CTRL, &v) != 0 || (v & 0x3F) != P8895_LDO38_1V8)) {
+				say("shub: 2: LDO38's voltage not set to 1.8 V (%02x): stopping\n", v);
+				return false;
+			}
+			if (hakios_acpm_pmic_update(HAKIOS_ACPM_PMIC_PMIC, P8895_LDO38_CTRL, LDO_ON, LDO_ON) != 0 ||
+			    hakios_acpm_pmic_read(HAKIOS_ACPM_PMIC_PMIC, P8895_LDO38_CTRL, &v) != 0 || (v & LDO_ON) != LDO_ON) {
+				say("shub: 2: LDO38 did not come on (%02x): stopping\n", v);
+				return false;
+			}
+			say("shub: 2: vdd_mcu_1p8 (LDO38) on at 1.8 V (%02x); 20 ms\n", v);
+			sleep_ms(20);
+		} else {
+			say("shub: 2: vdd_mcu_1p8 (LDO38) already on (%02x)\n", v);
+		}
+		pin_output(alive, P8895_BANK_GPA4, P8895_PIN_PWR_EN, true);
+		say("shub: 2: ssp_pwr_en gpa4-6 high; 20 ms\n");
+		sleep_ms(20);
+	}
+	if (is_8895) {
+		bus.div_ratio = div_ratio;
+		hakios_exynos_spi_power(&bus);
+		hakios_exynos_spi_reset(&bus);
+		say("shub: 2: SPI set up (USI08, mode 4); the hub's pins; NSTDBY low %u ms, then high\n", NSTDBY_LOW_MS);
+		pin_input(gpio_gpi1, P8895_BANK_GPI1, P8895_PIN_MCU_RESP);
+		pin_output(peric1, P8895_BANK_GPE6, P8895_PIN_MCU_REQ, false);
+		pin_input(alive, P8895_BANK_GPA3, P8895_PIN_HOST_REQ);
+		/*
+		 * HOST_REQ's pull left as the boot left it (none): the BCM4774 does not drive it, it reads high, and the hub is
+		 * read on every pass of pump(), as the Note8 port does. Samsung's pull-down (ssp_host_req: pin-pud 1) left it
+		 * low and the ROM's answer to the sync was never read (19 December 2026). pump() waits idle_us after a read
+		 * that brought nothing instead.
+		 */
+		pin_input(alive, P8895_BANK_GPA2, P8895_PIN_AP_SLEEP);         /* (as the Note8 port leaves it) */
+		pin_output(peric1, P8895_BANK_GPE2, P8895_PIN_CS, true);       /* cs-gpio: high, idle */
+		pin_output(peric1, P8895_BANK_GPF0, P8895_PIN_NSTDBY, false);
+		powered = true;
+		state = "powered";
+		sleep_ms(NSTDBY_LOW_MS);
+		pin_set(peric1, P8895_BANK_GPF0, P8895_PIN_NSTDBY, true);
+		sleep_ms(AFTER_POWER_MS);
+		look_pins("2");
+		return true;
+	}
 	if (!chub_clocked()) {
 		if (!chub_on_ok || (rd(pmu, CHUB_STATUS) & 0xf) == 0xf || !chub_power_on() || !chub_clocked()) {
 			say("shub: 2: CHUB is off; stopping\n");
@@ -515,9 +681,15 @@ xfer(uint32_t len)
 {
 	uint32_t e;
 
+	if (is_8895) {
+		pin_set(peric1, P8895_BANK_GPE2, P8895_PIN_CS, false);
+	}
 	hakios_exynos_spi_select(&bus, true);
 	e = hakios_exynos_spi_transfer(&bus, txf, rxf, len);
 	hakios_exynos_spi_select(&bus, false);
+	if (is_8895) {
+		pin_set(peric1, P8895_BANK_GPE2, P8895_PIN_CS, true);
+	}
 	if (e != 0) {
 		spi_errors++;
 		return false;
@@ -579,6 +751,32 @@ ssi_rx(void)
 {
 	uint16_t len, len2;
 
+	if (is_8895) {
+		/* half duplex: [0x20][0] -> [status][len], then len + 2 bytes */
+		memset(txf, 0, 2);
+		txf[0] = 0x20;
+		if (!xfer(2)) {
+			return false;
+		}
+		last_status = rxf[0];
+		len = rxf[1];
+		if (len == 0) {
+			return true;
+		}
+		memset(txf, 0, (size_t)len + 2);
+		txf[0] = 0x20;
+		if (!xfer((uint32_t)len + 2)) {
+			return false;
+		}
+		last_status = rxf[0];
+		len2 = rxf[1];
+		if (len2 < len) {
+			len = len2;
+		}
+		log_frame("rx", rxf, (size_t)len + 2);
+		feed(rxf + 2, len);
+		return true;
+	}
 	memset(txf, 0, 3);
 	txf[0] = SHUB_SSI_RX;
 	if (!xfer(3)) {
@@ -617,6 +815,17 @@ ssi_tx(const uint8_t *p, size_t m)
 
 	if (m > sizeof(pending)) {
 		return false;
+	}
+	if (is_8895) {
+		/* half duplex: [0x00][bytes] */
+		txf[0] = 0x00;
+		memcpy(txf + 1, p, m);
+		if (!xfer((uint32_t)m + 1)) {
+			return false;
+		}
+		log_frame("tx", txf, m + 1);
+		bytes_out += m;
+		return true;
 	}
 	memcpy(pending, p, m);
 	if (shub_ssi_room(last_status) != 0 && m > shub_ssi_room(last_status)) {
@@ -668,8 +877,18 @@ exchange(const uint8_t *p, size_t n)
 	if (!hello()) {
 		return false;
 	}
+	/*
+	 * The 8895's HOST_REQ is always high (power_on()), so "while it is high" read 64 frames every time, 63 of them empty:
+	 * about a millisecond of a processor per exchange, hundreds of exchanges a second (shub_thread a fifth of a core,
+	 * cpuprof, 19 December 2026). There a read that brings nothing ends the reading.
+	 */
 	while (ok && host_req() && frames++ < 64) {
+		uint64_t before = bytes_in;
+
 		ok = ssi_rx() && pay_ack();
+		if (is_8895 && bytes_in == before) {
+			break;
+		}
 	}
 	for (size_t at = 0; ok && at < n;) {
 		size_t chunk = n - at > SHUB_SSI_PAYLOAD - 8 ? SHUB_SSI_PAYLOAD - 8 : n - at;
@@ -677,7 +896,12 @@ exchange(const uint8_t *p, size_t n)
 		ok = ssi_tx(p + at, chunk) && pay_ack();
 		at += chunk;
 		while (ok && host_req() && frames++ < 64) {
+			uint64_t before = bytes_in;
+
 			ok = ssi_rx() && pay_ack();
+			if (is_8895 && bytes_in == before) {
+				break;
+			}
 		}
 	}
 	mcu_req(false);
@@ -700,7 +924,17 @@ pump(uint32_t ms, bool (*done)(void))
 			return;
 		}
 		if (host_req()) {
+			uint64_t before = bytes_in;
+
 			(void)exchange(NULL, 0);
+			/*
+			 * The 8895's HOST_REQ is always high (see power_on()): a read that brought nothing waits as an idle pass
+			 * does, once the sensors run (idle_us 4 ms). Without it shub_thread read the hub without a pause, 2.2 s
+			 * of every 5 (cpuprof, 19 December 2026). (Not while the firmware loads: idle_us is 0.5 ms then.)
+			 */
+			if (is_8895 && bytes_in == before && idle_us >= 1000) {
+				delay_for_interval(idle_us, NSEC_PER_USEC);
+			}
 		} else if (idle_us >= 1000) {
 			delay_for_interval(idle_us, NSEC_PER_USEC);
 		} else {
@@ -1111,6 +1345,14 @@ load_patch(void)
 
 	for (int tries = 0; tries < 20 && patch == NULL; tries++) {
 		patch = hakios_image_file("fw", PATCH_FILE, &size, NULL);
+#ifdef HAKIOS_DEVICE_IS_DREAM2LTE
+		if (patch == NULL && is_8895) {
+			patch = shub_fw_8895;           /* built into the kernel (hakios.shub_fw_8895.h) */
+			size = SHUB_FW_8895_BYTES;
+			say("shub: 4: the patch built into the kernel, %u bytes (the Note8's bcm_sensorhub_a1.bin)\n",
+			    (unsigned)SHUB_FW_8895_BYTES);
+		}
+#endif
 		if (patch == NULL) {
 			sleep_ms(500);
 		}
@@ -1165,11 +1407,11 @@ load_patch(void)
 			say("shub: 4: %u of %u written\n", sent, info.records);
 		}
 	}
-	say("shub: 4: all %u written in %llu ms; starting it at %08x\n", sent, (now_ns() - t0) / NSEC_PER_MSEC, PATCH_ENTRY);
+	say("shub: 4: all %u written in %llu ms; starting it at %08x\n", sent, (now_ns() - t0) / NSEC_PER_MSEC, is_8895 ? P8895_PATCH_ENTRY : PATCH_ENTRY);
 	{
 		uint8_t entry[4];
 
-		shub_put32(entry, PATCH_ENTRY);
+		shub_put32(entry, is_8895 ? P8895_PATCH_ENTRY : PATCH_ENTRY);
 		at = shub_rpc_put(pay, SHUB_RPC_START_APP, entry, 4);
 		(void)send_packet(0, pay, (uint16_t)at, false);
 	}
@@ -1452,12 +1694,12 @@ ssp_init(void)
 	say("shub: 5: WHOAMI 0x55\n");
 	b[0] = (uint8_t)acc_position;
 	b[1] = (uint8_t)acc_position;
-	b[2] = MAG_POSITION;
+	b[2] = (uint8_t)mag_position;
 	if (!ssp_cmd(SSP_SENSOR_FORMATION, SSP_AP2HUB_WRITE, 0, b, 3)) {
 		say("shub: 5: the formation not taken\n");
 	} else {
 		say("shub: 5: the formation: accelerometer and gyroscope at %u, magnetometer at %u (%s)\n", acc_position,
-		    MAG_POSITION, HAKIOS_DEVICE);
+		    mag_position, HAKIOS_DEVICE);
 	}
 	memset(b, 0, sizeof(b));
 	if (ssp_cmd(SSP_SENSOR_SCANNING, SSP_AP2HUB_READ, 0, b, 8)) {
@@ -2418,6 +2660,25 @@ static void
 shub_thread(void *param, __unused wait_result_t wr)
 {
 	steps = (uint32_t)(uintptr_t)param;
+	if (is_8895) {
+		say("shub: the Exynos 8895's sensor hub (%s: BCM4774 on spi_10@108C0000), %u steps\n", HAKIOS_DEVICE, steps);
+		peric1 = ml_io_map(P8895_PERIC1_PA, 0x1000);
+		gpio_gpi1 = ml_io_map(P8895_GPI1_PA, 0x1000);
+		alive = ml_io_map(P8895_ALIVE_PA, 0x1000);
+		if (!peric1 || !gpio_gpi1 || !alive) {
+			say("shub: a block could not be mapped\n");
+			goto out;
+		}
+		(void)hakios_acpm_init(say);
+		if (!look()) {
+			goto out;
+		}
+		if (steps < 2) {
+			goto done;
+		}
+		(void)from_step2();
+		goto done;
+	}
 	say("shub: the S9's sensor hub, %u steps\n", steps);
 	pmu = ml_io_map(PMU_PA, 0x5000);
 	cmu_top = ml_io_map(CMU_TOP_PA, 0x4000);
@@ -2447,7 +2708,7 @@ out:
 	say("shub: done: %llu bytes read, %llu sent, %u packets, %u refused, %u SPI errors, %u flow-control retries, %u "
 	    "times MCU_RESP did not come; the console's \"sensors\" can look and try again\n", bytes_in, bytes_out,
 	    tl.packets, tl.bad, spi_errors, fc_retries, hello_fails);
-	if (!pmu || !alive) {
+	if ((!is_8895 && !pmu) || !alive) {
 		thread_terminate(current_thread());
 	}
 	for (;;) {
@@ -2471,6 +2732,10 @@ console_do(void)
 	strlcpy(a, console_cmd, sizeof(a));
 	console_cmd_pending = false;    /* clear first: "retry" can end in run(), which also polls console_cmd_pending */
 
+	if (is_8895 && strncmp(a, "pins", 4) != 0 && strcmp(a, "retry") != 0) {
+		say("sensors: on the Exynos 8895 the console takes only \"pins\" and \"retry\" (the others are the S9's blocks)\n");
+		return;
+	}
 	if (strncmp(a, "pins", 4) == 0) {
 		(void)look();
 		say("sensors: MCU_RESP %u HOST_REQ %u now\n", mcu_resp(), host_req());
@@ -2631,8 +2896,33 @@ hakios_ssp_init(void)
 	if (!PE_parse_boot_argn("shub", &n, sizeof(n)) || n == 0) {
 		return;
 	}
-	if (pe_arm_get_soc_base_phys() != EXYNOS_SOC_BASE_PA) {
-		return;                 /* Exynos 9810 only */
+	is_8895 = strcmp(HAKIOS_DEVICE, "dream2lte") == 0 || strcmp(HAKIOS_DEVICE, "greatlte") == 0;
+	if (!is_8895 && pe_arm_get_soc_base_phys() != EXYNOS_SOC_BASE_PA) {
+		return;                 /* Exynos 9810, or the 8895's phones */
+	}
+	if (is_8895) {
+		bus.regs_pa = 0x108C0000;               /* spi_10: USI08 */
+		bus.usi_mode_pa = 0x10821018;
+		bus.usi_mode = 4;                       /* USI_SPI_SINGLE_MODE */
+		bus.cmu_pa = 0x10800000;                /* CMU_PERIC1 */
+		bus.cmu_size = 0x4000;
+		bus.gates[0] = 0x20A4;
+		bus.gates[1] = 0x20A8;
+		bus.ngates = 2;
+		bus.qch = 0x3054;
+		bus.div = 0;
+		bus.mux = 0x0220;
+		bus.div_ratio = 255;
+		div_ratio = 255;
+		bus.ipclk_mhz = 26;
+		bus.pins_pa = P8895_PERIC1_PA + P8895_BANK_GPE2;
+		bus.pins_mask = 0xf0ff0000u;
+		bus.pins_want = 0x20220000u;            /* gpe2-4/5/7 function 2 (SPI); gpe2-6 is the cs-gpio */
+		bus.pud_mask = 0x0000ff00u;
+		bus.pud_want = 0x00000100u;             /* gpe2-4 (MISO) pull-down */
+		/* the S8+'s device tree (exynos8895-dream2lte_eur_open_10.dts): ssp-acc-position 5, ssp-mag-position 6; the
+		 * Note8's port sends 3 and 6 */
+		mag_position = 6;
 	}
 	if (n > 6) {
 		n = 6;
@@ -2652,7 +2942,11 @@ hakios_ssp_init(void)
 	PE_parse_boot_argn("shub_req_len", &req_len, sizeof(req_len));
 	PE_parse_boot_argn("shub_peek", &peek, sizeof(peek));
 	acc_position = strcmp(HAKIOS_DEVICE, "star2lte") == 0 ? ACC_POSITION_S9PLUS : ACC_POSITION_S9;
+	if (is_8895) {
+		acc_position = strcmp(HAKIOS_DEVICE, "dream2lte") == 0 ? 5 : 3;
+	}
 	PE_parse_boot_argn("shub_acc_pos", &acc_position, sizeof(acc_position));
+	PE_parse_boot_argn("shub_mag_pos", &mag_position, sizeof(mag_position));
 	{
 		char text[48] = "";
 

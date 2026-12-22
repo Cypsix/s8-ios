@@ -949,6 +949,10 @@ psci_call(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3)
 		status = (int64_t)smc_call(function, a1, a2, NULL, NULL);
 		smc_x3 = 0;
 	}
+	/* a 32-bit answer (Samsung's firmware: AFFINITY_INFO's NOT_SUPPORTED came back as 0xFFFFFFFF) is a negative one */
+	if (((uint64_t)status >> 32) == 0 && (status & 0x80000000)) {
+		status = (int32_t)status;
+	}
 	return status;
 }
 

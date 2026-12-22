@@ -1344,6 +1344,22 @@ hc_wait(struct hc_slot *s, const char *what, bool count)
 			return ETIMEDOUT;
 		}
 		us = hc_us_since(started);
+		if (us > TIMEOUT_MS * 1000ULL && (hc_read(UFSHC_UTRLDBR) & bit) == 0) {
+			__asm__ volatile ("dsb sy" ::: "memory");
+			hc_dma_sync(s->utrd, 32);
+		}
+		if (us > TIMEOUT_MS * 1000ULL && (hc_read(UFSHC_UTRLDBR) & bit) == 0 && (s->utrd[2] & 0xff) != OCS_INVALID) {
+			/* the waiter was kept off a CPU past the timeout (19 Dec 2026: every core at 100% during boot) while
+			 * the command finished: its doorbell bit is clear and its descriptor written back, so it is done */
+			hc_say("ufs: native: slot %u (%s) seen done only after %llu ms (OCS %x): taken as done\n", s->number, what,
+			    us / 1000, s->utrd[2] & 0xff);
+			if (hc_mode == HC_OWN) {
+				lck_mtx_lock(&hc_lock);
+				(void)hc_finish(s, HC_BY_DB);   /* its completion bits acknowledged, as a seen completion's are */
+				lck_mtx_unlock(&hc_lock);
+			}
+			break;
+		}
 		if (us > TIMEOUT_MS * 1000ULL) {
 			hc_say("ufs: native: slot %u (%s) not done in %u s (doorbell %08x, IS %08x, HCS %08x): "
 			    "this path is off from now on\n", s->number, what, TIMEOUT_MS / 1000, hc_read(UFSHC_UTRLDBR),
@@ -3138,10 +3154,21 @@ ufshc_own_probe(void)
 	uint32_t mode = 4;
 	char name[32] = "pci";
 
+	uint32_t step = 0;
+
 	PE_parse_boot_argn("ufs_native", &mode, sizeof(mode));
+#ifdef EXYNOS_TMU_8895_PA
+	/*
+	 * A kernel built for the Exynos 8895 (Galaxy S8, S8+): its controller is the S9's own mode's (the same block at
+	 * 0x11120000, this SoC's PMU and SYSREG addresses from its header), run to step 5 as the S8+ boots it. The default
+	 * here, so that "ufs_native_soc=exynos9810 ufs_native_step=5" need not take room on a boot line of 607 characters.
+	 */
+	strlcpy(name, "exynos9810", sizeof(name));
+	step = 5;
+#endif
 	/* ufs_native_soc=NAME: the controller own mode takes: pci (QEMU's, the default), sm7325, exynos9810, lga (the Pixel 10's, read only), lga-qemu */
 	(void)PE_parse_boot_arg_str("ufs_native_soc", name, sizeof(name));
-	return hc_own_probe(name, mode, 0);
+	return hc_own_probe(name, mode, step);
 }
 
 /* own mode not taken: said, and kept for ufs=3's summary (the first reason) */

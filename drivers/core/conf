@@ -13,6 +13,10 @@ standard bsd/dev/hakios.platform.c
 standard bsd/dev/hakios.cryptobench.c
 	help    kern.hakios.crypto_bench: the kernel's SHA and AES with the ARMv8 instructions and in C, measured when read
 
+standard bsd/dev/hakios.netlog.c
+	help    boot-arg netlog=1: the console's text (the kernel's and every program's) on TCP port 7777 for a PC to read
+	help    (netlog_port=N); always copied into a ring of 1 MB, sent only with netlog=1
+
 standard bsd/dev/hakios.systrace.c
 	help    boot-arg systrace=1|2 (systrace_name=): the BSD system calls that fail, or all of them, in the kernel log. unix_syscall()
 	help    makes one test per call (bsd/dev/arm/systemcalls.c)
